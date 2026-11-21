@@ -8,17 +8,27 @@ from pathlib import Path
 from typing import List, Optional
 
 
-def get_capi_library_path() -> Path:
-    """Returns the expected path of libluthon_capi.so / .dylib / .dll."""
+def get_native_library_path() -> Path:
+    """Returns the expected path of libluthon.so / .dylib / .dll."""
     native_dir = Path(__file__).parent.resolve()
     ext = ".dylib" if sys.platform == "darwin" else (".dll" if sys.platform == "win32" else ".so")
-    return native_dir / f"libluthon_capi{ext}"
+    return native_dir / f"libluthon{ext}"
+
+
+def get_capi_library_path() -> Path:
+    """Returns the expected path of libluthon.so / .dylib / .dll."""
+    return get_native_library_path()
+
+
+def get_native_static_library_path() -> Path:
+    """Returns the expected path of libluthon.a."""
+    native_dir = Path(__file__).parent.resolve()
+    return native_dir / "libluthon.a"
 
 
 def get_capi_static_library_path() -> Path:
-    """Returns the expected path of libluthon_capi.a."""
-    native_dir = Path(__file__).parent.resolve()
-    return native_dir / "libluthon_capi.a"
+    """Returns the expected path of libluthon.a."""
+    return get_native_static_library_path()
 
 
 def get_source_files() -> List[Path]:
@@ -123,6 +133,9 @@ def compile_capi_proxy(force: bool = False) -> Path:
         pass  # Non-fatal if ar fails
 
     return lib_path
+
+
+compile_native_library = compile_capi_proxy
 
 
 def compile_wasi_target(

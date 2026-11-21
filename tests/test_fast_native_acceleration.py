@@ -114,6 +114,22 @@ print("REGEX_ISOLATION_PASS")
     assert "REGEX_ISOLATION_PASS" in res.stdout
 
 
+def test_json_string_escaping_reuses_module_callback():
+    code = '''
+import json
+
+values = ["quote: \\\" slash: \\\\", "".join(chr(i) for i in range(32)), "repeated"] * 100
+encoded = json.dumps(values)
+decoded = json.loads(encoded)
+assert decoded == values
+assert json.dumps(["plain", "quoted"]) == '["plain","quoted"]'
+print("JSON_ESCAPE_ROUNDTRIP_PASS")
+'''
+    res = _run_luthon_code(code)
+    assert res.returncode == 0, f"Failed: {res.stderr}"
+    assert "JSON_ESCAPE_ROUNDTRIP_PASS" in res.stdout
+
+
 def test_embedded_native_c_json_acceleration():
     code = """
 import json

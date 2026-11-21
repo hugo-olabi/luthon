@@ -15,7 +15,7 @@ from luthon.cli import main as cli_main
 class TestCAPIProxyAndReflection(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        # Ensure libluthon_capi.so is compiled
+        # Ensure libluthon.so is compiled
         cls.capi_lib = compile_capi_proxy()
         assert cls.capi_lib.exists(), f"Failed to build {cls.capi_lib}"
 
@@ -28,7 +28,7 @@ class TestCAPIProxyAndReflection(unittest.TestCase):
         return output_so
 
     def test_capi_proxy_compilation(self):
-        """Verify libluthon_capi.so builds cleanly and exports core symbols."""
+        """Verify libluthon.so builds cleanly and exports core symbols."""
         self.assertTrue(self.capi_lib.exists())
         self.assertGreater(self.capi_lib.stat().st_size, 1000)
 
@@ -423,7 +423,7 @@ ffi.cdef[[
 local RTLD_NOW = 2
 local RTLD_GLOBAL = 256
 local h_capi = ffi.C.dlopen("{self.capi_lib}", bit.bor(RTLD_NOW, RTLD_GLOBAL))
-assert(h_capi ~= nil, "failed to load libluthon_capi.so")
+assert(h_capi ~= nil, "failed to load libluthon.so")
 
 local h_numpy = ffi.C.dlopen("{so_path}", bit.bor(RTLD_NOW, RTLD_GLOBAL))
 if h_numpy == nil then

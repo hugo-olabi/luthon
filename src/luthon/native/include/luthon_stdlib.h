@@ -154,6 +154,11 @@ EXPORT LuthonJsonVal *luthon_json_parse(const char *dat, size_t len, size_t *out
 EXPORT void          luthon_json_free(void *ctx);
 EXPORT const char   *luthon_json_read(const char *dat, size_t len, size_t *out_val_count);
 EXPORT char         *luthon_json_write(const void *val, size_t *out_len);
+EXPORT void           luthon_json_write_free(char *data);
+
+/* Direct Lua 5.1 C API JSON Engine */
+EXPORT int            luthon_lua_json_decode(void *L);
+EXPORT int            luthon_lua_json_encode(void *L);
 
 #ifdef __cplusplus
 }
