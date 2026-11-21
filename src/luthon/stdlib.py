@@ -148,25 +148,26 @@ pcall(function()
     void          luthon_json_free(void *ctx);
     const char   *luthon_json_read(const char *dat, size_t len, size_t *out_val_count);
     char         *luthon_json_write(const void *val, size_t *out_len);
+    void          luthon_json_write_free(char *data);
   ]]
 end)
 
 local _luthon_native_lib = nil
 pcall(function()
   local candidates = {}
-  local env_lib = os.getenv("LUTHON_CAPI_LIB")
+  local env_lib = os.getenv("LUTHON_LIB")
   if env_lib and env_lib ~= "" then table.insert(candidates, env_lib) end
-  if _G.__LUTHON_CAPI_LIB__ and _G.__LUTHON_CAPI_LIB__ ~= "" then table.insert(candidates, _G.__LUTHON_CAPI_LIB__) end
-  table.insert(candidates, "src/luthon/native/libluthon_capi.so")
-  table.insert(candidates, "./src/luthon/native/libluthon_capi.so")
-  table.insert(candidates, "./libluthon_capi.so")
-  table.insert(candidates, "libluthon_capi.so")
+  if _G.__LUTHON_LIB__ and _G.__LUTHON_LIB__ ~= "" then table.insert(candidates, _G.__LUTHON_LIB__) end
+  table.insert(candidates, "src/luthon/native/libluthon.so")
+  table.insert(candidates, "./src/luthon/native/libluthon.so")
+  table.insert(candidates, "./libluthon.so")
+  table.insert(candidates, "libluthon.so")
   local info = debug.getinfo(1, "S")
   if info and info.source and info.source:sub(1, 1) == "@" then
     local src_path = info.source:sub(2)
     local dir = src_path:match("(.*/)") or ""
-    table.insert(candidates, dir .. "../native/libluthon_capi.so")
-    table.insert(candidates, dir .. "libluthon_capi.so")
+    table.insert(candidates, dir .. "../native/libluthon.so")
+    table.insert(candidates, dir .. "libluthon.so")
   end
   for _, cand in ipairs(candidates) do
     if cand and cand ~= "" then
@@ -174,6 +175,12 @@ pcall(function()
       if ok and lib then
         _luthon_native_lib = lib
         _G._luthon_native_lib = lib
+        if package and package.loadlib then
+          local ok_d, dec = pcall(package.loadlib, cand, "luthon_lua_json_decode")
+          if ok_d and type(dec) == "function" then _G._native_json_decode = dec end
+          local ok_e, enc = pcall(package.loadlib, cand, "luthon_lua_json_encode")
+          if ok_e and type(enc) == "function" then _G._native_json_encode = enc end
+        end
         break
       end
     end
@@ -925,6 +932,14 @@ function _seq_extend(seq, other)
 end
 
 function __luthon_set(t, i, v)
+  if type(t) == "table" and type(i) == "string" and string.byte(i, 1) ~= 95 then
+    local mt = getmetatable(t)
+    if mt == nil or mt == _dict_mt or mt == _G._dict_mt or (mt and mt.__dict__) then
+      if v == nil then v = _G._luthon_none end
+      t[i] = v
+      return
+    end
+  end
   if type(t) == "table" and rawget(t, "_buf") and rawget(t, "_len") then
     t[i] = v
     return
@@ -1923,6 +1938,60 @@ function dict(t)
 end
 
 local _lua_raw_str_find = string.find
+
+function _luthon_fast_str_find(s, sub, start, stop)
+  if type(s) == "string" then
+    local init = 1
+    if start and start ~= 0 then
+      if start < 0 then
+        local ps = #s + start
+        init = ps < 0 and 1 or (ps + 1)
+      else
+        init = start + 1
+      end
+    end
+    local pos = _lua_raw_str_find(s, sub, init, true)
+    if not pos then return -1 end
+    if stop ~= nil then
+      local py_end = stop < 0 and (#s + stop) or stop
+      if pos - 1 >= py_end then return -1 end
+    end
+    return pos - 1
+  elseif type(s) == "table" and s.find then
+    return s:find(sub, start, stop)
+  end
+  return -1
+end
+_G._luthon_fast_str_find = _luthon_fast_str_find
+
+function _luthon_fast_str_index(s, sub, start, stop)
+  if type(s) == "string" then
+    local init = 1
+    if start and start ~= 0 then
+      if start < 0 then
+        local ps = #s + start
+        init = ps < 0 and 1 or (ps + 1)
+      else
+        init = start + 1
+      end
+    end
+    local pos = _lua_raw_str_find(s, sub, init, true)
+    if pos then
+      if stop ~= nil then
+        local py_end = stop < 0 and (#s + stop) or stop
+        if pos - 1 >= py_end then error("ValueError: substring not found", 0) end
+      end
+      return pos - 1
+    end
+    error("ValueError: substring not found", 0)
+  elseif type(s) == "table" then
+    if s.index then return s:index(sub, start, stop) end
+    if _list_methods and _list_methods.index then return _list_methods.index(s, sub, start, stop) end
+  end
+  error("ValueError: substring not found", 0)
+end
+_G._luthon_fast_str_index = _luthon_fast_str_index
+
 local _orig_string_format = string.format
 local _str_methods
 _str_methods = {
@@ -2109,29 +2178,8 @@ _str_methods = {
   decode = function(s, encoding)
     return s
   end,
-  find = function(s, sub, start, stop)
-    start = (start or 0) + 1
-    if start < 1 then start = 1 end
-    local pos, end_pos = _lua_raw_str_find(s, sub, start, true)
-    if not pos then return -1 end
-    if stop ~= nil then
-      local py_end = stop < 0 and (#s + stop) or stop
-      if pos - 1 >= py_end then return -1 end
-    end
-    return pos - 1
-  end,
-  index = function(s, sub, start, stop)
-    if stop == nil and type(start) == "number" and start >= 0 then
-      local pos = _lua_raw_str_find(s, sub, start + 1, true)
-      if pos then return pos - 1 end
-      error("ValueError: substring not found", 0)
-    end
-    local idx = _str_methods.find(s, sub, start, stop)
-    if idx == -1 then
-      error("ValueError: substring not found", 0)
-    end
-    return idx
-  end,
+  find = _luthon_fast_str_find,
+  index = _luthon_fast_str_index,
   count = function(s, sub, start, stop)
     if sub == "" then return #s + 1 end
     start = (start or 0) + 1
@@ -5282,6 +5330,7 @@ local _b64lut = nil
 local _b64chars_ptr = nil
 local _b32chars_ptr = nil
 local _static_b32_buf = nil
+base64._native_b64_buffers = {encode = nil, encode_capacity = 0, decode = nil, decode_capacity = 0}
 local b32chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
 if _b64_ffi_ok and _b64_bit_ok then
   _b64lut = _b64_ffi.new("int16_t[256]")
@@ -5304,9 +5353,12 @@ base64.b64encode = function(data)
   local max_out = math.floor((len + 2) / 3) * 4 + 4
 
   if _luthon_native_lib ~= nil then
-    local buf = ffi.new("char[?]", max_out)
-    local n = _luthon_native_lib.luthon_b64_encode(ffi.cast("const uint8_t*", data), len, buf)
-    return ffi.string(buf, n)
+    if base64._native_b64_buffers.encode_capacity < max_out then
+      base64._native_b64_buffers.encode = ffi.new("char[?]", max_out)
+      base64._native_b64_buffers.encode_capacity = max_out
+    end
+    local n = _luthon_native_lib.luthon_b64_encode(ffi.cast("const uint8_t*", data), len, base64._native_b64_buffers.encode)
+    return ffi.string(base64._native_b64_buffers.encode, n)
   elseif _b64_ffi_ok and _b64_bit_ok then
     local buf = _b64_ffi.new("uint8_t[?]", max_out)
     local ptr = _b64_ffi.cast("const uint8_t*", data)
@@ -5372,9 +5424,12 @@ base64.b64decode = function(data)
   local max_out = math.floor(len * 3 / 4) + 4
 
   if _luthon_native_lib ~= nil then
-    local buf = ffi.new("uint8_t[?]", max_out)
-    local n = _luthon_native_lib.luthon_b64_decode(data, len, buf)
-    return ffi.string(buf, n)
+    if base64._native_b64_buffers.decode_capacity < max_out then
+      base64._native_b64_buffers.decode = ffi.new("uint8_t[?]", max_out)
+      base64._native_b64_buffers.decode_capacity = max_out
+    end
+    local n = _luthon_native_lib.luthon_b64_decode(data, len, base64._native_b64_buffers.decode)
+    return ffi.string(base64._native_b64_buffers.decode, n)
   elseif _b64_ffi_ok and _b64_bit_ok then
     local buf = _b64_ffi.new("uint8_t[?]", max_out)
     local ptr = _b64_ffi.cast("const uint8_t*", data)
@@ -5658,10 +5713,10 @@ io.BytesIO = function(initial)
           void Py_DecRef(PyObject *o);
         ]]
         local lib_paths = {
-          "src/luthon/native/libluthon_capi.so",
-          "../luthon/src/luthon/native/libluthon_capi.so",
-          (os.getenv("LUTHON_CAPI_LIB") or ""),
-          ((os.getenv("HOME") or "") .. "/Projects/luthon/src/luthon/native/libluthon_capi.so"),
+          "src/luthon/native/libluthon.so",
+          "../luthon/src/luthon/native/libluthon.so",
+          (os.getenv("LUTHON_LIB") or ""),
+          ((os.getenv("HOME") or "") .. "/Projects/luthon/src/luthon/native/libluthon.so"),
         }
         for _, lp in ipairs(lib_paths) do
           if lp ~= "" then
@@ -5672,7 +5727,7 @@ io.BytesIO = function(initial)
             end
           end
         end
-        return ffi.load("libluthon_capi.so")
+        return ffi.load("libluthon.so")
       end)
       if ok_load and capi then
         _cached_capi_stream = capi
@@ -6199,9 +6254,125 @@ local _json_esc_map = {
   ['\t'] = '\\t',
 }
 local function _json_escape_str(s)
+  if string.find(s, '["\\%z\1-\31]') == nil then
+    return '"' .. s .. '"'
+  end
   return '"' .. s:gsub('["\\%z\1-\31]', function(c)
     return _json_esc_map[c] or string.format("\\u%04x", string.byte(c))
   end) .. '"'
+end
+
+json._native_writer_state = json._native_writer_state or {capacity = 4096}
+function _luthon_json_native_node(x, state, depth)
+  if depth > 512 then state.failed = true; return nil end
+  if state.count >= state.capacity then state.overflow = true; return nil end
+  local slot = state.count
+  state.count = slot + 1
+  local node = state.nodes_ptr + slot
+  node.next = nil
+  node.child = nil
+  node.key = nil
+  node.key_len = 0
+  node.str_val = nil
+  node.str_len = 0
+  node.num_val = 0
+  node.type = 0
+  node.bool_val = false
+
+  if x == nil or x == _G._luthon_none or (type(x) == "table" and (rawget(x, "__is_none__") == true or rawget(x, "_is_py_none") == true)) then
+    node.type = 0
+    return node
+  end
+
+  local value_type = type(x)
+  if value_type == "string" then
+    node.type = 3
+    node.str_val = x
+    node.str_len = #x
+    return node
+  elseif value_type == "number" then
+    if x == math.floor(x) and math.abs(x) > 9007199254740991 then state.failed = true; return nil end
+    node.type = 2
+    node.num_val = x
+    return node
+  elseif value_type == "boolean" then
+    node.type = 1
+    node.bool_val = x
+    return node
+  elseif value_type ~= "table" then
+    state.failed = true
+    return nil
+  end
+
+  local mt = getmetatable(x)
+  local is_dict = (mt and (mt.__dict__ or mt == _dict_mt or (_G._dict_mt and mt == _G._dict_mt))) or rawget(x, "_dict")
+  local is_arr = false
+  if not is_dict then
+    if (mt and (mt.__list__ or mt.__tuple__ or mt == _list_mt or mt == _tuple_mt or (_G._list_mt and mt == _G._list_mt) or (_G._tuple_mt and mt == _G._tuple_mt))) or rawget(x, "_list") or rawget(x, "_buf") or rawget(x, "_len") ~= nil then
+      is_arr = true
+    elseif #x > 0 then
+      is_arr = true
+    end
+  end
+
+  local previous = nil
+  if is_arr then
+    node.type = 4
+    local n = len(x)
+    for i = 1, n do
+      local child = _luthon_json_native_node(x[i], state, depth + 1)
+      if child == nil then return nil end
+      if previous == nil then node.child = child else previous.next = child end
+      previous = child
+    end
+  else
+    node.type = 5
+    for k, v in pairs(x) do
+      if k ~= "_dict" and k ~= "_list" and k ~= "_len" and k ~= "__class__" and k ~= "__type" then
+        if type(k) ~= "string" then state.failed = true; return nil end
+        local child = _luthon_json_native_node(v, state, depth + 1)
+        if child == nil then return nil end
+        child.key = k
+        child.key_len = #k
+        if previous == nil then node.child = child else previous.next = child end
+        previous = child
+      end
+    end
+  end
+  return node
+end
+
+function _luthon_json_try_native_dumps(x)
+  if _luthon_native_lib == nil or _luthon_native_lib.luthon_json_write == nil or _luthon_native_lib.luthon_json_write_free == nil then return nil end
+  local state = json._native_writer_state
+  if state.nodes == nil then
+    local ok, nodes = pcall(ffi.new, "LuthonJsonVal[?]", state.capacity)
+    if not ok then return nil end
+    state.nodes = nodes
+    state.nodes_ptr = ffi.cast("LuthonJsonVal*", nodes)
+    state.out_len = ffi.new("size_t[1]")
+  end
+  while true do
+    state.count = 0
+    state.failed = false
+    state.overflow = false
+    local root = _luthon_json_native_node(x, state, 0)
+    if not state.failed and not state.overflow and root ~= nil then
+      local output = _luthon_native_lib.luthon_json_write(ffi.cast("const void*", root), state.out_len)
+      if output ~= nil then
+        local result = ffi.string(output, tonumber(state.out_len[0]))
+        _luthon_native_lib.luthon_json_write_free(output)
+        return result
+      end
+      return nil
+    end
+    if state.failed or not state.overflow or state.capacity >= 65536 then return nil end
+    state.capacity = state.capacity * 2
+    local ok, nodes = pcall(ffi.new, "LuthonJsonVal[?]", state.capacity)
+    if not ok then return nil end
+    state.nodes = nodes
+    state.nodes_ptr = ffi.cast("LuthonJsonVal*", nodes)
+  end
 end
 
 local function _json_dumps_val(x, buf)
@@ -6211,7 +6382,13 @@ local function _json_dumps_val(x, buf)
   end
   local t = type(x)
   if t == "string" then
-    buf[#buf+1] = _json_escape_str(x)
+    if string.find(x, '["\\%z\1-\31]') == nil then
+      buf[#buf+1] = '"'
+      buf[#buf+1] = x
+      buf[#buf+1] = '"'
+    else
+      buf[#buf+1] = _json_escape_str(x)
+    end
   elseif t == "number" then
     if x ~= x then buf[#buf+1] = "NaN"
     elseif x == 1/0 then buf[#buf+1] = "Infinity"
@@ -6245,7 +6422,13 @@ local function _json_dumps_val(x, buf)
         if k ~= "_dict" and k ~= "_list" and k ~= "_len" and k ~= "__class__" and k ~= "__type" then
           if not first then buf[#buf+1] = "," else first = false end
           local k_str = (k == _G._luthon_none or (type(k) == "table" and rawget(k, "__is_none__"))) and "null" or tostring(k)
-          buf[#buf+1] = _json_escape_str(k_str)
+          if string.find(k_str, '["\\%z\1-\31]') == nil then
+            buf[#buf+1] = '"'
+            buf[#buf+1] = k_str
+            buf[#buf+1] = '"'
+          else
+            buf[#buf+1] = _json_escape_str(k_str)
+          end
           buf[#buf+1] = ":"
           _json_dumps_val(v, buf)
         end
@@ -6258,6 +6441,12 @@ local function _json_dumps_val(x, buf)
 end
 
 json.dumps = function(x)
+  if _G._native_json_encode ~= nil then
+    local res = _G._native_json_encode(x, _dict_mt or _G._dict_mt, _list_mt or _G._list_mt, _G._luthon_none or _G.None)
+    if res ~= nil then return res end
+  end
+  local native_result = _luthon_json_try_native_dumps(x)
+  if native_result ~= nil then return native_result end
   local buf = {}
   _json_dumps_val(x, buf)
   return table.concat(buf)
@@ -6483,6 +6672,10 @@ end
 
 json.decode = function(s)
   s = tostring(s or "")
+  if _G._native_json_decode ~= nil then
+    local res = _G._native_json_decode(s, _dict_mt or _G._dict_mt, _list_mt or _G._list_mt, _G._luthon_none or _G.None)
+    if res ~= nil then return res end
+  end
   if _luthon_native_lib and _luthon_native_lib.luthon_json_parse then
     local out_consumed = ffi.new("size_t[1]")
     local out_ctx = ffi.new("void*[1]")
@@ -7735,10 +7928,10 @@ local function _get_thread_lib()
     ]]
   end)
   local candidate_paths = {
-    "src/luthon/native/libluthon_capi.so",
-    "./src/luthon/native/libluthon_capi.so",
-    "./libluthon_capi.so",
-    "libluthon_capi.so"
+    "src/luthon/native/libluthon.so",
+    "./src/luthon/native/libluthon.so",
+    "./libluthon.so",
+    "libluthon.so"
   }
   for _, cp in ipairs(candidate_paths) do
     local ok_load, lib = pcall(ffi.load, cp)

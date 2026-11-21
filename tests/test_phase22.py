@@ -8,6 +8,7 @@ from luthon.benchmarks import (
     WORKLOAD_FANnkuch,
     WORKLOAD_FLOAT,
     WORKLOAD_RICHARDS,
+    general_runtime_workloads,
 )
 from luthon.cli import run_file, compile_file
 
@@ -34,6 +35,22 @@ def test_pyperformance_workloads_execution_and_speedup(tmp_path):
     assert "fannkuch" in report
     assert "float_norm" in report
     assert "richards" in report
+
+
+def test_general_runtime_benchmark_workloads_verify(tmp_path):
+    runner = BenchmarkRunner(work_dir=tmp_path / "general_runtime")
+
+    for name, source in general_runtime_workloads(repetitions=5, in_process_warmups=1):
+        result = runner.run_benchmark(name, source, iterations=1, warmups=0)
+        assert result.verified, f"{name} output differed between Python and LuaJIT"
+        assert result.steady_speedup > 0
+
+    report = runner.generate_report()
+    assert "Settings: unspecified" in report
+    assert "runtime_json" in report
+    assert "runtime_json_encode" in report
+    assert "runtime_json_decode" in report
+    assert "runtime_base64" in report
 
 
 def test_jit_profiler_and_dump_traces_cli(tmp_path):

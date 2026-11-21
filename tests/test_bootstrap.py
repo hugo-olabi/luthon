@@ -4,6 +4,13 @@ import subprocess
 from pathlib import Path
 
 
+def test_python_and_pure_lua_runtime_preludes_match():
+    from luthon.stdlib import STDLIB_LUA
+
+    bootstrap = (Path(__file__).parent.parent / "src/luthon/lua/bootstrap.lua").read_text()
+    assert STDLIB_LUA.lstrip("\n") == bootstrap
+
+
 def test_pure_lua_bootstrap_transpile_and_run(tmp_path):
     prog = """
 def is_even(n):

@@ -308,15 +308,15 @@ function M.load_binary_extension(name, path)
   local ok_ffi, ffi = pcall(require, "ffi")
   if not ok_ffi or not ffi then return nil end
 
-  local capi_path = "src/luthon/native/libluthon_capi.so"
+  local capi_path = "src/luthon/native/libluthon.so"
   local cand_paths = {
-    os.getenv("LUTHON_CAPI_LIB") or "",
-    _G.__LUTHON_CAPI_LIB__ or "",
-    "src/luthon/native/libluthon_capi.so",
-    "../luthon/src/luthon/native/libluthon_capi.so",
-    (os.getenv("HOME") or "") .. "/Projects/luthon/src/luthon/native/libluthon_capi.so",
-    "./libluthon_capi.so",
-    "libluthon_capi.so",
+    os.getenv("LUTHON_LIB") or "",
+    _G.__LUTHON_LIB__ or "",
+    "src/luthon/native/libluthon.so",
+    "../luthon/src/luthon/native/libluthon.so",
+    (os.getenv("HOME") or "") .. "/Projects/luthon/src/luthon/native/libluthon.so",
+    "./libluthon.so",
+    "libluthon.so",
   }
   for _, cp in ipairs(cand_paths) do
     if cp ~= "" then

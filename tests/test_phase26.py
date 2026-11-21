@@ -63,6 +63,32 @@ print("RE_ENC:", encoded == raw_b64)
         assert norm_lua == norm_py
 
 
+def test_base64_native_buffers_grow_and_reuse(tmp_path):
+    """Check native Base64 buffers when inputs shrink and later grow again."""
+    py_file = tmp_path / "test_b64_buffer_reuse.py"
+    lua_file = tmp_path / "test_b64_buffer_reuse.lua"
+    py_file.write_text("""
+import base64
+
+payloads = [b"a" * 8192, b"small", b"b" * 32768, b"", b"c" * 2048]
+for raw in payloads:
+    encoded = base64.b64encode(raw)
+    decoded = base64.b64decode(encoded)
+    assert decoded == raw
+    assert base64.b64encode(decoded) == encoded
+print("B64_BUFFER_REUSE_OK")
+""")
+    compile_file(py_file, use_ir=True, no_cache=True, output_path=lua_file)
+
+    env = os.environ.copy()
+    pkg_src = str(Path(__file__).parent.parent / "src")
+    extra_paths = f"{pkg_src}/?.lua;{pkg_src}/?/init.lua;{pkg_src}/luthon/lua/?.lua"
+    env["LUA_PATH"] = f"{extra_paths};;"
+    result = subprocess.run(["luajit", str(lua_file)], capture_output=True, text=True, env=env)
+    assert result.returncode == 0, f"Lua failed: {result.stderr}"
+    assert "B64_BUFFER_REUSE_OK" in result.stdout
+
+
 def test_json_ffi_decoding_parity(tmp_path):
     """Verify FFI cJSON / fast JSON parser against CPython json module."""
     data = {

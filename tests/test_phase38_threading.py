@@ -51,7 +51,7 @@ ffi.cdef[[
   bool           luthon_channel_is_empty(const LuthonChannel *chan);
   void           luthon_channel_destroy(LuthonChannel *chan);
 ]]
-local lib = ffi.load('src/luthon/native/libluthon_capi.so')
+local lib = ffi.load('src/luthon/native/libluthon.so')
 local pool = lib.luthon_threadpool_create(4)
 assert(lib.luthon_threadpool_worker_count(pool) == 4, 'Expected 4 workers')
 
@@ -354,7 +354,7 @@ ffi.cdef[[
   bool           luthon_channel_pop(LuthonChannel *chan, LuthonMessage *out_msg);
   void           luthon_channel_destroy(LuthonChannel *chan);
 ]]
-local lib = ffi.load('src/luthon/native/libluthon_capi.so')
+local lib = ffi.load('src/luthon/native/libluthon.so')
 
 -- Allocate contiguous typed buffer of 1000 doubles
 local count = 1000
