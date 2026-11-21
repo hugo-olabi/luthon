@@ -233,6 +233,24 @@ local function _emit(ins)
     local cmp_op = args[1] or ""
     local mapped_op = cmp_op:gsub("eq","=="):gsub("ne","~="):gsub("lt","<"):gsub("le","<="):gsub("gt",">"):gsub("ge",">=")
     return ins.result .. " = (" .. args[2] .. " " .. mapped_op .. " " .. args[3] .. ")"
+  elseif o == "BYTE_CMP" then
+    local cmp_op = args[1] or ""
+    local mapped_op = cmp_op:gsub("eq","=="):gsub("ne","~="):gsub("lt","<"):gsub("le","<="):gsub("gt",">"):gsub("ge",">=")
+    local s = args[2]
+    local lower = args[3]
+    local ord_c = args[4]
+    local l_expr
+    if lower == "nil" or lower == nil then
+      l_expr = "1"
+    else
+      local num = tonumber(lower)
+      if num ~= nil then
+        l_expr = tostring(num + 1)
+      else
+        l_expr = "(" .. tostring(lower) .. " + 1)"
+      end
+    end
+    return ins.result .. " = (string.byte(" .. tostring(s) .. ", " .. l_expr .. ") " .. mapped_op .. " " .. tostring(ord_c) .. ")"
   elseif o == "CMP" then
     local c = _CMP_MAP[args[1]] or args[1]
     if c == "_luthon_in" or c == "_luthon_not_in" then

@@ -826,3 +826,56 @@ print(f"P1:{parse_int_safe('123')} P2:{parse_int_safe('abc')}")
     assert "pcall(_try_closure_parse_int_safe_1" in body
     assert "pcall(function()" not in body
 
+
+def test_byte_cmp_specialization():
+    code = """
+END_DELIM = b'e'
+
+def scan_until_delim(s, f):
+    while s[f:f+1] != END_DELIM:
+        if s[f:f+1] == b'0':
+            pass
+        f += 1
+    return f
+
+data = b"abc00123e"
+res = scan_until_delim(data, 0)
+print(f"DELIM_POS:{res}")
+"""
+    out = _run_lua(code)
+    assert "DELIM_POS:8" in out
+
+    lua = transpile_ir(code, optimize=True)
+    body = lua.split("function scan_until_delim")[1].split("end")[0]
+    assert "string.byte" in body
+    assert "_luthon_cmp" not in body
+
+
+def test_dispatch_table_seeding_and_inlined_append():
+    code = """
+handlers = {}
+
+def parse_val(x, f):
+    f += 1
+    return (int(x[f:f+2]), f + 2)
+
+handlers[b'i'] = parse_val
+
+def parse_stream(x):
+    out = []
+    f = 0
+    while f < len(x):
+        v, f = handlers[x[f:f+1]](x, f)
+        out.append(v)
+    return out
+
+res = parse_stream(b"i42i99")
+print(f"OUT:{res[0]},{res[1]}")
+"""
+    out = _run_lua(code)
+    assert "OUT:42,99" in out
+
+    lua = transpile_ir(code, optimize=True)
+    assert "[#" in lua
+    assert "string.byte" in lua
+

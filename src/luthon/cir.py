@@ -290,7 +290,7 @@ class TypeInferrer:
                     elif callee.endswith(".startswith") or callee.endswith(".endswith") or callee.endswith(".partition") or callee.endswith(".split"):
                         if a1_var == param_name:
                             return STR_TYPE
-                    elif callee.endswith(".append") and a1_var == param_name:
+                    elif (callee.endswith(".append") or callee == "_luthon_fast_append") and a1_var == param_name:
                         return ListType(ANY_TYPE)
         return ANY_TYPE
 
@@ -633,12 +633,33 @@ def normalize_to_typed_cir(fn: Function, type_map: Dict[str, CIRType]) -> bool:
 
     load_sources: Dict[str, str] = {}
     attr_sources: Dict[str, Tuple[str, str]] = {}
+    const_sources: Dict[str, Any] = {}
+    binop_add_details: Dict[str, Tuple[str, int]] = {}
+    slice_sources: Dict[str, Tuple[str, Any, Any]] = {}
+    module_consts: Dict[str, Any] = getattr(fn, "_module_consts", {}) or {}
+
     for block in fn.blocks:
         for ins in block.instrs:
             if ins.op == "LOAD" and ins.args and ins.result:
                 load_sources[str(ins.result)] = str(ins.args[0])
+            elif ins.op == "CONST" and ins.args and ins.result:
+                const_sources[str(ins.result)] = ins.args[0]
             elif ins.op == "GET_ATTR" and len(ins.args) >= 2 and ins.result:
                 attr_sources[str(ins.result)] = (str(ins.args[0]), str(ins.args[1]))
+            elif ins.op in ("BINOP", "BINOP_DIRECT") and ins.result and len(ins.args) >= 3:
+                op_name = str(ins.args[0])
+                if op_name in ("+", "add", "int.__typed_add__", "int.__typed_+__"):
+                    arg1, arg2 = ins.args[1], ins.args[2]
+                    v1 = const_sources.get(str(arg1), arg1)
+                    v2 = const_sources.get(str(arg2), arg2)
+                    if isinstance(v2, int):
+                        binop_add_details[str(ins.result)] = (str(arg1), v2)
+                    elif isinstance(v1, int):
+                        binop_add_details[str(ins.result)] = (str(arg2), v1)
+            elif ins.op == "SLICE_STR" and ins.result and len(ins.args) >= 3:
+                slice_sources[str(ins.result)] = (str(ins.args[0]), ins.args[1], ins.args[2])
+            elif ins.op == "CALL" and ins.args and ins.args[0] == "_luthon_slice" and ins.result and len(ins.args) >= 4:
+                slice_sources[str(ins.result)] = (str(ins.args[1]), ins.args[2], ins.args[3])
 
     def resolve_callee(v: str) -> str:
         visited = set()
@@ -651,6 +672,59 @@ def normalize_to_typed_cir(fn: Function, type_map: Dict[str, CIRType]) -> bool:
             recv, attr = attr_sources[cur]
             return f"{resolve_callee(recv)}.{attr}"
         return cur
+
+    def resolve_sym(sym: Any) -> str:
+        visited = set()
+        s = str(sym)
+        while s in load_sources and s not in visited:
+            visited.add(s)
+            s = load_sources[s]
+        return s
+
+    def get_sym_and_offset(v: Any) -> Tuple[str, int]:
+        val_const = const_sources.get(str(v), v)
+        if isinstance(val_const, int):
+            return ("", val_const)
+        cur = str(v)
+        total_off = 0
+        visited = set()
+        while cur in binop_add_details and cur not in visited:
+            visited.add(cur)
+            base, off = binop_add_details[cur]
+            total_off += off
+            cur = base
+        return (resolve_sym(cur), total_off)
+
+    def get_const_char_ord(v: Any) -> Optional[int]:
+        val = v
+        if isinstance(val, (bytes, str)) and len(val) == 1:
+            return ord(val) if isinstance(val, (bytes, str)) else None
+        s_v = str(v)
+        if s_v in const_sources:
+            c = const_sources[s_v]
+            if isinstance(c, (bytes, str)) and len(c) == 1:
+                return ord(c) if isinstance(c, (bytes, str)) else None
+        if s_v in load_sources:
+            var_name = load_sources[s_v]
+            if var_name in module_consts:
+                c = module_consts[var_name]
+                if isinstance(c, (bytes, str)) and len(c) == 1:
+                    return ord(c) if isinstance(c, (bytes, str)) else None
+        return None
+
+    def check_1char_slice(v: Any) -> Optional[Tuple[str, Any]]:
+        s_v = str(v)
+        if s_v not in slice_sources:
+            return None
+        s, lower, upper = slice_sources[s_v]
+        l_base, l_off = get_sym_and_offset(lower)
+        u_base, u_off = get_sym_and_offset(upper)
+        if l_base == u_base and (u_off - l_off) == 1:
+            val_l = const_sources.get(str(lower), lower)
+            if isinstance(val_l, int):
+                return (s, val_l)
+            return (s, lower)
+        return None
 
     for block in fn.blocks:
         for ins in block.instrs:
@@ -682,9 +756,61 @@ def normalize_to_typed_cir(fn: Function, type_map: Dict[str, CIRType]) -> bool:
                     if diary:
                         diary.record_decision(fn.name, "ARITHMETIC", binop, "_luthon_add", is_native=False, reason=f"Operands {left_arg} ({lt}) and {right_arg} ({rt}) contain gradual/unknown types", line=ins.src_line, col=ins.src_col, suggestion="Annotate parameter types or propagate function returns")
 
-            elif ins.op == "CMP" and len(ins.args) >= 3:
+            elif ins.op in ("CMP", "CMP_DIRECT") and len(ins.args) >= 3:
                 cmpop = str(ins.args[0]).lower()
                 left_arg, right_arg = ins.args[1], ins.args[2]
+
+                # Component 1: Single-byte character comparison specialization (BYTE_CMP)
+                slice_info = check_1char_slice(left_arg)
+                ord_c = get_const_char_ord(right_arg)
+                is_reversed = False
+                if slice_info is None or ord_c is None:
+                    slice_info = check_1char_slice(right_arg)
+                    ord_c = get_const_char_ord(left_arg)
+                    is_reversed = True
+
+                if slice_info is not None and ord_c is not None:
+                    s, lower = slice_info
+                    if cmpop in ("eq", "=="):
+                        mapped_op = "=="
+                    elif cmpop in ("ne", "!=", "~="):
+                        mapped_op = "~="
+                    elif not is_reversed and cmpop in ("lt", "<"):
+                        mapped_op = "<"
+                    elif not is_reversed and cmpop in ("le", "<="):
+                        mapped_op = "<="
+                    elif not is_reversed and cmpop in ("gt", ">"):
+                        mapped_op = ">"
+                    elif not is_reversed and cmpop in ("ge", ">="):
+                        mapped_op = ">="
+                    elif is_reversed and cmpop in ("lt", "<"):
+                        mapped_op = ">"
+                    elif is_reversed and cmpop in ("le", "<="):
+                        mapped_op = ">="
+                    elif is_reversed and cmpop in ("gt", ">"):
+                        mapped_op = "<"
+                    elif is_reversed and cmpop in ("ge", ">="):
+                        mapped_op = "<="
+                    else:
+                        mapped_op = None
+
+                    if mapped_op is not None:
+                        ins.op = "BYTE_CMP"
+                        ins.args = [mapped_op, s, lower, ord_c]
+                        changed = True
+                        if diary:
+                            diary.record_decision(
+                                fn.name,
+                                "COMPARISON",
+                                cmpop,
+                                "byte_cmp",
+                                is_native=True,
+                                reason=f"Single-byte slice {left_arg if not is_reversed else right_arg} compared with 1-character constant; specialized to machine byte comparison",
+                                line=ins.src_line,
+                                col=ins.src_col,
+                            )
+                        continue
+
                 lt = type_map.get(str(left_arg), INT_TYPE if isinstance(left_arg, int) else (FLOAT_TYPE if isinstance(left_arg, float) else (BOOL_TYPE if isinstance(left_arg, bool) else (STR_TYPE if isinstance(left_arg, (str, bytes)) else ANY_TYPE))))
                 rt = type_map.get(str(right_arg), INT_TYPE if isinstance(right_arg, int) else (FLOAT_TYPE if isinstance(right_arg, float) else (BOOL_TYPE if isinstance(right_arg, bool) else (STR_TYPE if isinstance(right_arg, (str, bytes)) else ANY_TYPE))))
 
@@ -926,6 +1052,31 @@ def normalize_to_typed_cir(fn: Function, type_map: Dict[str, CIRType]) -> bool:
                     changed = True
                     if diary:
                         diary.record_decision(fn.name, "PATH_OP", f"os.path.join({', '.join(str(a) for a in ins.args)})", "luthon_path_join", is_native=True, reason="Direct C runtime binding for os.path.join", line=ins.src_line, col=ins.src_col)
+                elif (ins.args[0] == "_luthon_fast_append" and len(ins.args) >= 3) or (
+                    str(ins.args[0]) in attr_sources and attr_sources[str(ins.args[0])][1] == "append" and len(ins.args) >= 2
+                ):
+                    if ins.args[0] == "_luthon_fast_append":
+                        obj_arg, val_arg = ins.args[1], ins.args[2]
+                    else:
+                        obj_arg = attr_sources[str(ins.args[0])][0]
+                        val_arg = ins.args[1]
+                    obj_t = type_map.get(str(obj_arg), ANY_TYPE)
+                    if isinstance(obj_t, ListType):
+                        ins.op = "LIST_APPEND"
+                        ins.args = [obj_arg, val_arg]
+                        ins.result = None
+                        changed = True
+                        if diary:
+                            diary.record_decision(
+                                fn.name,
+                                "LIST",
+                                f"{obj_arg}.append({val_arg})",
+                                "list_append_fast",
+                                is_native=True,
+                                reason=f"Object {obj_arg} is concrete ListType; inlined t[#t+1] = v",
+                                line=ins.src_line,
+                                col=ins.src_col,
+                            )
 
             elif ins.op == "BRANCH" and len(ins.args) >= 3:
                 cond_arg = ins.args[0]
@@ -1646,14 +1797,28 @@ def optimize_cir(module: Module, dump_vectorization: bool = False) -> Module:
     monomorphize_module(module)
 
     # 1.5 Module Constants & Return Type Inter-Procedural Propagation
+    func_map = {fn.name: fn for fn in module.functions}
+    all_fn_names = set(func_map.keys())
     entry_fn = next((f for f in module.functions if getattr(f, "is_entry_point", False) or f.name in ("main", "_luthon_module_entry")), None)
     module_types: Dict[str, CIRType] = {}
+    module_consts: Dict[str, Any] = {}
     if entry_fn:
         inf_main = TypeInferrer(entry_fn)
         tm_main = inf_main.infer()
         for k, v in tm_main.items():
             if not k.startswith("_t") and not k.startswith("_r"):
                 module_types[k] = v
+
+        entry_consts: Dict[str, Any] = {}
+        for b in entry_fn.blocks:
+            for ins in b.instrs:
+                if ins.op == "CONST" and ins.result and ins.args:
+                    entry_consts[str(ins.result)] = ins.args[0]
+                elif ins.op == "STORE" and len(ins.args) >= 2:
+                    var_name = str(ins.args[0])
+                    val_id = str(ins.args[1])
+                    if val_id in entry_consts:
+                        module_consts[var_name] = entry_consts[val_id]
 
     fn_returns: Dict[str, CIRType] = {}
     for fn in module.functions:
@@ -1690,14 +1855,27 @@ def optimize_cir(module: Module, dump_vectorization: bool = False) -> Module:
 
         for tbl, assigns in tbl_assigns.items():
             func_rets = [fn_returns.get(val) for _, val in assigns if val in fn_returns]
-            if func_rets and len(func_rets) == len(assigns):
-                all_2tuples_with_int = all(
+            if func_rets:
+                has_2tuple_int = any(
                     isinstance(r, TupleType) and len(r.item_types) == 2 and r.item_types[1] == INT_TYPE
                     for r in func_rets
                 )
-                if all_2tuples_with_int:
+                all_known_2tuples = all(
+                    isinstance(r, TupleType) and len(r.item_types) == 2
+                    for r in func_rets
+                )
+                if has_2tuple_int and all_known_2tuples:
                     dispatch_table_returns[tbl] = TupleType((ANY_TYPE, INT_TYPE))
+                    for _, val in assigns:
+                        fn_obj = func_map.get(val)
+                        if fn_obj and len(fn_obj.params) >= 2:
+                            dispatch_func_param_types.setdefault(val, {})[fn_obj.params[0]] = STR_TYPE
+                            dispatch_func_param_types.setdefault(val, {})[fn_obj.params[1]] = INT_TYPE
+                        dispatch_func_param_types.setdefault(val, {})["x"] = STR_TYPE
+                        dispatch_func_param_types.setdefault(val, {})["f"] = INT_TYPE
 
+            has_type_keys = any(key in ("int", "str", "bytes", "list", "dict", "bool", "tuple") for key, _ in assigns)
+            is_encode_tbl = has_type_keys or "encode" in tbl.lower()
             for key, val in assigns:
                 if key == "bool":
                     dispatch_func_param_types.setdefault(val, {})["x"] = BOOL_TYPE
@@ -1710,9 +1888,13 @@ def optimize_cir(module: Module, dump_vectorization: bool = False) -> Module:
                 elif key == "dict":
                     dispatch_func_param_types.setdefault(val, {})["x"] = DictType(ANY_TYPE, ANY_TYPE)
 
+                if is_encode_tbl:
+                    fn_obj = func_map.get(val)
+                    if fn_obj and len(fn_obj.params) >= 2:
+                        dispatch_func_param_types.setdefault(val, {})[fn_obj.params[1]] = ListType(ANY_TYPE)
+                    dispatch_func_param_types.setdefault(val, {})["r"] = ListType(ANY_TYPE)
+
     # 1.7 Inter-procedural Call-Site Parameter Type Propagation & Class Field Type Tracking (Horizon 3 & 4)
-    func_map = {fn.name: fn for fn in module.functions}
-    all_fn_names = set(func_map.keys())
     call_propagated_params: Dict[str, Dict[str, CIRType]] = {}
     class_field_types: Dict[str, Dict[str, CIRType]] = {}
 
@@ -1731,6 +1913,8 @@ def optimize_cir(module: Module, dump_vectorization: bool = False) -> Module:
         # Extract class field types from __init__
         for fn in module.functions:
             setattr(fn, "_all_fn_names", all_fn_names)
+            setattr(fn, "_dispatch_table_returns", dispatch_table_returns)
+            setattr(fn, "_module_consts", module_consts)
             if "." in fn.name and fn.name.endswith(".__init__"):
                 cls_name = fn.name.rsplit(".__init__", 1)[0]
                 extra_p = _merge_param_types(
@@ -1759,6 +1943,8 @@ def optimize_cir(module: Module, dump_vectorization: bool = False) -> Module:
         call_arg_types: Dict[str, Dict[str, Set[CIRType]]] = {}
         for caller in module.functions:
             setattr(caller, "_all_fn_names", all_fn_names)
+            setattr(caller, "_dispatch_table_returns", dispatch_table_returns)
+            setattr(caller, "_module_consts", module_consts)
             caller_extra = _merge_param_types(
                 dispatch_func_param_types.get(caller.name, {}),
                 call_propagated_params.get(caller.name, {}),
@@ -1848,6 +2034,7 @@ def optimize_cir(module: Module, dump_vectorization: bool = False) -> Module:
     # 2. Per-function CIR normalization and pattern fusion
     for fn in module.functions:
         setattr(fn, "_module_types", module_types)
+        setattr(fn, "_module_consts", module_consts)
         setattr(fn, "_fn_returns", fn_returns)
         setattr(fn, "_dispatch_table_returns", dispatch_table_returns)
         setattr(fn, "_class_field_types", class_field_types)

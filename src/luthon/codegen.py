@@ -156,6 +156,21 @@ def _emit(ins):
         cmp_op = (ins.args[0] or "")
         mapped_op = cmp_op.replace("eq","==").replace("ne","~=").replace("lt","<").replace("le","<=").replace("gt",">").replace("ge",">=")
         return ins.result + " = (" + ins.args[1] + " " + mapped_op + " " + ins.args[2] + ")"
+    if o == "BYTE_CMP":
+        cmp_op = (ins.args[0] or "")
+        mapped_op = cmp_op.replace("eq","==").replace("ne","~=").replace("lt","<").replace("le","<=").replace("gt",">").replace("ge",">=")
+        s = ins.args[1]
+        lower = ins.args[2]
+        ord_c = ins.args[3]
+        if lower in ("nil", None):
+            l_expr = "1"
+        else:
+            try:
+                l_int = int(lower)
+                l_expr = str(l_int + 1)
+            except (ValueError, TypeError):
+                l_expr = f"({lower} + 1)"
+        return f"{ins.result} = (string.byte({s}, {l_expr}) {mapped_op} {ord_c})"
     if o == "CALL":
         args = ", ".join(str(a) for a in ins.args[1:])
         if ins.result:
@@ -463,6 +478,17 @@ def _get_ins_reads(ins):
             if isinstance(a, str):
                 reads.append(a)
     elif op in ("SLICE_STR", "STR_FIND", "STR_INDEX"):
+        for a in ins.args:
+            if isinstance(a, str):
+                reads.append(a)
+    elif op == "BYTE_CMP":
+        s = ins.args[1]
+        lower = ins.args[2]
+        if isinstance(s, str):
+            reads.append(s)
+        if isinstance(lower, str):
+            reads.append(lower)
+    elif op == "LIST_APPEND":
         for a in ins.args:
             if isinstance(a, str):
                 reads.append(a)
