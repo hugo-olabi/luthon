@@ -131,3 +131,53 @@ size_t luthon_hex_decode(const char *src, size_t src_len, uint8_t *dst) {
     }
     return out_len;
 }
+
+/* =========================================================================
+ * Direct Lua 5.1 C API Base64 Engine
+ * ========================================================================= */
+
+typedef struct lua_State lua_State;
+
+extern int         lua_gettop(lua_State *L);
+extern const char *lua_tolstring(lua_State *L, int idx, size_t *len);
+extern void        lua_pushlstring(lua_State *L, const char *s, size_t len);
+
+int luthon_lua_b64encode(void *L_ptr) {
+    lua_State *L = (lua_State *)L_ptr;
+    if (lua_gettop(L) < 1) return 0;
+    size_t len = 0;
+    const char *str = lua_tolstring(L, 1, &len);
+    if (!str || len == 0) {
+        lua_pushlstring(L, "", 0);
+        return 1;
+    }
+    size_t max_out = ((len + 2) / 3) * 4 + 4;
+    char stack_buf[4096];
+    char *out_buf = max_out <= sizeof(stack_buf) ? stack_buf : (char *)malloc(max_out);
+    if (!out_buf) return 0;
+
+    size_t written = luthon_b64_encode((const uint8_t *)str, len, out_buf);
+    lua_pushlstring(L, out_buf, written);
+    if (out_buf != stack_buf) free(out_buf);
+    return 1;
+}
+
+int luthon_lua_b64decode(void *L_ptr) {
+    lua_State *L = (lua_State *)L_ptr;
+    if (lua_gettop(L) < 1) return 0;
+    size_t len = 0;
+    const char *str = lua_tolstring(L, 1, &len);
+    if (!str || len == 0) {
+        lua_pushlstring(L, "", 0);
+        return 1;
+    }
+    size_t max_out = (len * 3) / 4 + 4;
+    uint8_t stack_buf[4096];
+    uint8_t *out_buf = max_out <= sizeof(stack_buf) ? stack_buf : (uint8_t *)malloc(max_out);
+    if (!out_buf) return 0;
+
+    size_t written = luthon_b64_decode(str, len, out_buf);
+    lua_pushlstring(L, (const char *)out_buf, written);
+    if (out_buf != stack_buf) free(out_buf);
+    return 1;
+}

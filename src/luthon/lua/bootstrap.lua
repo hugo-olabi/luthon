@@ -177,6 +177,10 @@ pcall(function()
           if ok_d and type(dec) == "function" then _G._native_json_decode = dec end
           local ok_e, enc = pcall(package.loadlib, cand, "luthon_lua_json_encode")
           if ok_e and type(enc) == "function" then _G._native_json_encode = enc end
+          local ok_b64e, b64e = pcall(package.loadlib, cand, "luthon_lua_b64encode")
+          if ok_b64e and type(b64e) == "function" then _G._native_b64_encode = b64e end
+          local ok_b64d, b64d = pcall(package.loadlib, cand, "luthon_lua_b64decode")
+          if ok_b64d and type(b64d) == "function" then _G._native_b64_decode = b64d end
         end
         break
       end
@@ -5344,6 +5348,10 @@ if _b64_ffi_ok and _b64_bit_ok then
 end
 
 base64.b64encode = function(data)
+  if _G._native_b64_encode ~= nil then
+    local res = _G._native_b64_encode(tostring(data or ""))
+    if res ~= nil then return res end
+  end
   data = tostring(data or "")
   local len = #data
   if len == 0 then return "" end
@@ -5415,6 +5423,10 @@ base64.b64encode = function(data)
 end
 
 base64.b64decode = function(data)
+  if _G._native_b64_decode ~= nil then
+    local res = _G._native_b64_decode(tostring(data or ""))
+    if res ~= nil then return res end
+  end
   data = tostring(data or "")
   local len = #data
   if len == 0 then return "" end

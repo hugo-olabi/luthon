@@ -4,6 +4,10 @@
 #include <errno.h>
 #include <math.h>
 
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 typedef struct LuthonJsonArenaChunk {
     struct LuthonJsonArenaChunk *next;
     size_t cap;
@@ -499,6 +503,18 @@ static inline int int64_to_str(char *buf, int64_t val) {
 static bool json_write_string(LuthonJsonWriteBuffer *buf, const char *data, size_t len) {
     if (!json_write_reserve(buf, len + 2)) return false;
     size_t i = 0;
+#if defined(__AVX2__)
+    while (i + 32 <= len) {
+        __m256i chunk = _mm256_loadu_si256((const __m256i *)(data + i));
+        __m256i quote = _mm256_cmpeq_epi8(chunk, _mm256_set1_epi8('"'));
+        __m256i slash = _mm256_cmpeq_epi8(chunk, _mm256_set1_epi8('\\'));
+        __m256i ctrl = _mm256_cmpeq_epi8(_mm256_min_epu8(chunk, _mm256_set1_epi8(0x1F)), chunk);
+        __m256i mask_vec = _mm256_or_si256(_mm256_or_si256(quote, slash), ctrl);
+        int mask = _mm256_movemask_epi8(mask_vec);
+        if (mask != 0) break;
+        i += 32;
+    }
+#endif
     while (i + 8 <= len) {
         uint64_t v;
         memcpy(&v, data + i, 8);

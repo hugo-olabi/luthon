@@ -160,6 +160,10 @@ EXPORT void           luthon_json_write_free(char *data);
 EXPORT int            luthon_lua_json_decode(void *L);
 EXPORT int            luthon_lua_json_encode(void *L);
 
+/* Direct Lua 5.1 C API Base64 Engine */
+EXPORT int            luthon_lua_b64encode(void *L);
+EXPORT int            luthon_lua_b64decode(void *L);
+
 #ifdef __cplusplus
 }
 #endif
