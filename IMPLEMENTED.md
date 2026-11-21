@@ -329,18 +329,18 @@ Eliminate PyBridge fallback overhead for heavy binary extensions (PIL/Pillow, Nu
 Restructure and mature Luthon's native C library (`src/luthon/native/`) from a single proxy file into a clean, modular multi-file architecture designed for ongoing growth and comprehensive CPython ABI emulation.
 
 - [x] Multi-File Modular C Architecture: decompose `capi_proxy.c` into domain-specific translation units under `src/luthon/native/` (`core/object.c`, `core/types.c`, `protocols/mapping.c`, `protocols/sequence.c`, `protocols/buffer.c`, `io/stream.c`, `modules/loader.c`, `include/luthon_capi.h`)
-- [x] Unified CMake/Ninja & Fast C Build System: introduce modular build configuration in `build_capi.py` supporting incremental compilation, static/shared outputs (`libluthon_capi.so` / `.a`), and multi-platform compilation flags (-O3, LTO, -fvisibility=hidden)
+- [x] Unified CMake/Ninja & Fast C Build System: introduce modular build configuration in `build_capi.py` supporting incremental compilation, static/shared outputs (`libluthon.so` / `.a`), and multi-platform compilation flags (-O3, LTO, -fvisibility=hidden)
 - [x] Comprehensive Type Metaclass & Slot Dispatch: implement complete `PyType_Ready`, `tp_richcompare`, `tp_iter`/`tp_iternext`, and dynamic heap-type allocation (`PyType_FromSpec`) across decomposed subsystems
 - [x] Native Extension Unit Test Harness & Header Verification: add C-level unit tests and ABI header compliance tests verifying third-party binary compatibility against standard CPython ABI headers
 
 ## Phase 29 — Native C-API Dynamic Linking & ABI Expansion for Real Extensions
 
-Achieve zero-CPython native execution of third-party C-extensions (such as Pillow's `_imaging.so` and NumPy's `_multiarray_umath.so`) by expanding `libluthon_capi.so` dynamic symbols and type allocation without custom Lua reimplementations.
+Achieve zero-CPython native execution of third-party C-extensions (such as Pillow's `_imaging.so` and NumPy's `_multiarray_umath.so`) by expanding `libluthon.so` dynamic symbols and type allocation without custom Lua reimplementations.
 
-- [x] Dynamic Linker ABI Coverage: export missing CPython ABI symbols in `libluthon_capi.so` required by compiled extensions (`PyExc_*` exception singletons, `PyErr_Format`, `PyModule_AddObjectRef`, `PyCapsule_*`, `_PyObject_New`, `_Py_Dealloc`)
+- [x] Dynamic Linker ABI Coverage: export missing CPython ABI symbols in `libluthon.so` required by compiled extensions (`PyExc_*` exception singletons, `PyErr_Format`, `PyModule_AddObjectRef`, `PyCapsule_*`, `_PyObject_New`, `_Py_Dealloc`)
 - [x] C-Level Heap Object Allocation & Lifetime: implement `_PyObject_New` allocating memory matching `PyTypeObject.tp_basicsize` and wire type slot dispatch directly to LuaJIT FFI trampolines
 - [x] PyCapsule Inter-Module Table Sharing: implement `PyCapsule_New` and `PyCapsule_GetPointer` so C-extensions can pass internal C-API dispatch tables between shared libraries
-- [x] In-Place C-Extension Reflection Verification: verify `_imaging.so` and `_multiarray_umath.so` load and execute in-place directly via `BinaryReflector` and `libluthon_capi.so` without `libpython3.so`
+- [x] In-Place C-Extension Reflection Verification: verify `_imaging.so` and `_multiarray_umath.so` load and execute in-place directly via `BinaryReflector` and `libluthon.so` without `libpython3.so`
 
 ## Phase 39 — SIMD & Vectorization Lowering in CIR (AVX2 / NEON Auto-Vectorization)
 

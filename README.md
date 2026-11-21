@@ -121,7 +121,7 @@ source
 | `nyi.py` | JIT Diagnostics | Static NYI auditor, loop-invariant allocation hoisting, CData memory anchoring. |
 | `codegen.py` / `codegen.lua` | Code Generation | Emits LuaJIT gotos, labels, FFI structs, and class metatables. |
 | `stdlib.py` / `bootstrap.lua` | Runtime | Complete Lua runtime prelude implementing Python builtins, async/await, and modules. |
-| `native/` (`libluthon_capi.so`) | C-API Proxy & Stdlib | Native C implementations for fast codecs, path resolution, memory PNG streaming, and CPython ABI proxy. |
+| `native/` (`libluthon.so`) | Native Engine & Stdlib | Native C implementations for fast codecs, path resolution, memory PNG streaming, and CPython ABI proxy. |
 | `reflect.py` | Binary Reflection | Automatic inspection and LuaJIT FFI binding generator for precompiled C-extensions (`.so` / `.pyd`). |
 | `hpy.lua` | Native Interop | HPy Universal ABI trampoline and zero-copy NumPy array wrapping. |
 | `pybridge.lua` | Native Interop | Lazy CPython FFI bridge for transparent PyObject proxying and NYI fallback reporting. |
@@ -180,7 +180,7 @@ source
 
 ## Performance and Benchmarks
 
-Luthon includes an automated benchmark harness running standard Computer Language Benchmarks Game (CLBG) and PyPerformance workloads against CPython 3.13:
+Luthon includes an automated benchmark harness for standard Computer Language Benchmarks Game (CLBG), PyPerformance, general runtime, and read only production workloads. The table below is a historical snapshot against CPython 3.13; use the commands below for current matched-interpreter measurements:
 
 | Benchmark | Workload | CPython 3.13 | Luthon (LuaJIT) | Speedup |
 | --- | --- | --- | --- | --- |
@@ -190,6 +190,20 @@ Luthon includes an automated benchmark harness running standard Computer Languag
 | Float Norm | 1000 3D vector normalizations | 0.15 s | 0.05 s | ~2.8x |
 | Fannkuch | Permutation generation | 0.06 s | 0.03 s | ~2.0x |
 | Richards | OS task dispatcher simulation | 0.09 s | 0.04 s | ~2.2x |
+
+Run the general runtime and real-world production codebase workload suites with repeatable, in-process timings:
+
+```bash
+PYTHONPATH=src python3 -m luthon.benchmarks \
+  --suite all \
+  --target-root /path/to/production-checkout \
+  --compare-pythons \
+  --payload all \
+  --iterations 7 --passes 3 --repetitions 5000 \
+  --in-process-warmups 100 --profile
+```
+
+Use `--suite general` to run numeric, strings/bytes, base64, recursive containers, and JSON workloads without external checkouts. `--profile-workload NAME` can be repeated to limit LuaJIT profiling to selected workload names; without it, `--profile` profiles every workload in the selected suite. Benchmark reports record interpreter versions and run settings.
 
 ## AI Disclaimer and Community Contribution
 
