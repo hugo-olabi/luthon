@@ -325,8 +325,17 @@ end"""
         return ins.result + " = list_repeat(" + ins.args[0] + ", " + ins.args[1] + ")"
     if o == "LIST_APPEND":
         return ins.args[0] + "[#" + ins.args[0] + "+1] = " + ins.args[1]
+    if o == "STORE_SUBSCR_FAST_KEY":
+        t, k, val = ins.args[0], ins.args[1], ins.args[2]
+        return f"{t}[{k}] = ({val} == nil and _G._luthon_none or {val})"
     if o == "SUBSCR_FAST_KEY":
         return ins.result + " = " + ins.args[0] + "[" + ins.args[1] + "]"
+    if o == "STR_FIND":
+        args = ", ".join(str(a) for a in ins.args)
+        return f"{ins.result} = _luthon_fast_str_find({args})"
+    if o == "STR_INDEX":
+        args = ", ".join(str(a) for a in ins.args)
+        return f"{ins.result} = _luthon_fast_str_index({args})"
     if o == "SLICE_STR":
         s, l, u = ins.args[0], ins.args[1], ins.args[2]
         l_expr = "1" if l in ("nil", None) else f"({l} + 1)"
@@ -453,7 +462,7 @@ def _get_ins_reads(ins):
         for a in ins.args:
             if isinstance(a, str):
                 reads.append(a)
-    elif op == "SLICE_STR":
+    elif op in ("SLICE_STR", "STR_FIND", "STR_INDEX"):
         for a in ins.args:
             if isinstance(a, str):
                 reads.append(a)
@@ -529,19 +538,19 @@ def generate(module, sourcemap=None):
         "      ]]",
         "    end)",
         "    local _candidates = {}",
-        "    local _env_lib = os.getenv(\"LUTHON_CAPI_LIB\")",
+        "    local _env_lib = os.getenv(\"LUTHON_LIB\")",
         "    if _env_lib and _env_lib ~= '' then table.insert(_candidates, _env_lib) end",
-        "    if _G.__LUTHON_CAPI_LIB__ and _G.__LUTHON_CAPI_LIB__ ~= '' then table.insert(_candidates, _G.__LUTHON_CAPI_LIB__) end",
-        "    table.insert(_candidates, 'src/luthon/native/libluthon_capi.so')",
-        "    table.insert(_candidates, './src/luthon/native/libluthon_capi.so')",
-        "    table.insert(_candidates, './libluthon_capi.so')",
-        "    table.insert(_candidates, 'libluthon_capi.so')",
+        "    if _G.__LUTHON_LIB__ and _G.__LUTHON_LIB__ ~= '' then table.insert(_candidates, _G.__LUTHON_LIB__) end",
+        "    table.insert(_candidates, 'src/luthon/native/libluthon.so')",
+        "    table.insert(_candidates, './src/luthon/native/libluthon.so')",
+        "    table.insert(_candidates, './libluthon.so')",
+        "    table.insert(_candidates, 'libluthon.so')",
         "    local _info = debug.getinfo(1, 'S')",
         "    if _info and _info.source and _info.source:sub(1, 1) == '@' then",
         "      local _src_path = _info.source:sub(2)",
         "      local _dir = _src_path:match('(.*/)') or ''",
-        "      table.insert(_candidates, _dir .. '../native/libluthon_capi.so')",
-        "      table.insert(_candidates, _dir .. 'libluthon_capi.so')",
+        "      table.insert(_candidates, _dir .. '../native/libluthon.so')",
+        "      table.insert(_candidates, _dir .. 'libluthon.so')",
         "    end",
         "    for _, _p in ipairs(_candidates) do",
         "      if _p and _p ~= '' then",

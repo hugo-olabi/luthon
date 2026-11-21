@@ -1757,6 +1757,20 @@ function IRLowerer:_lower_expr_impl(node)
       return res
     end
 
+    if node.func and node.func._type == "Attribute" and (node.func.attr == "find" or node.func.attr == "index")
+       and node.args and #node.args >= 1 and #node.args <= 3
+       and (not node.keywords or #node.keywords == 0) then
+      local obj = self:lower_expr(node.func.value)
+      local fn_name = node.func.attr == "find" and "_luthon_fast_str_find" or "_luthon_fast_str_index"
+      local call_args = {fn_name, obj}
+      for _, a in ipairs(node.args) do
+        table.insert(call_args, self:lower_expr(a))
+      end
+      local res = self:_new_tmp()
+      self:_emit("CALL", call_args, res)
+      return res
+    end
+
     if node.func._type == "Name" and node.func.id == "super" and (not node.args or #node.args == 0) then
       local cur_cls = self._cur_class
       local first_arg = self._cur_method_first_arg

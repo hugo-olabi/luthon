@@ -403,6 +403,10 @@ local function _emit(ins)
     return args[1] .. "[#" .. args[1] .. "+1] = " .. args[2]
   elseif o == "SUBSCR_FAST_KEY" then
     return ins.result .. " = " .. args[1] .. "[" .. args[2] .. "]"
+  elseif o == "STR_FIND" then
+    return ins.result .. " = _luthon_fast_str_find(" .. table.concat(args, ", ") .. ")"
+  elseif o == "STR_INDEX" then
+    return ins.result .. " = _luthon_fast_str_index(" .. table.concat(args, ", ") .. ")"
   elseif o == "SLICE_STR" then
     local s, l, u = args[1], args[2], args[3]
     local l_expr = (l == "nil" or l == nil) and "1" or ("(" .. l .. " + 1)")

@@ -510,7 +510,7 @@ class TypeInferrer:
             return {BOOL_TYPE}
         elif op in ("PATH_BASENAME", "PATH_DIRNAME", "PATH_JOIN"):
             return {STR_TYPE}
-        elif op == "PATH_GETSIZE":
+        elif op in ("PATH_GETSIZE", "STR_FIND", "STR_INDEX"):
             return {INT_TYPE}
 
         elif op in ("SUBSCR", "SUBSCR_DIRECT", "SUBSCR_FAST_INDEX", "SUBSCR_FAST_VAR_INDEX"):
@@ -573,7 +573,7 @@ class TypeInferrer:
                     return {InstanceType("array")}
                 if any(c == "iter" for c in c_names) and len(ins.args) > 1:
                     return {self._get_type(ins.args[1])}
-                if any(c in ("int", "_luthon_fast_int", "len", "_luthon_raw_len", "math.floor", "math.ceil", "math.trunc", "ord", "hash") for c in c_names):
+                if any(c in ("int", "_luthon_fast_int", "len", "_luthon_raw_len", "math.floor", "math.ceil", "math.trunc", "ord", "hash", "_luthon_fast_str_find", "_luthon_fast_str_index") for c in c_names):
                     return {INT_TYPE}
                 if any(c in ("str", "_luthon_str", "_luthon_str_len", "chr", "repr") for c in c_names):
                     return {STR_TYPE}
@@ -753,6 +753,11 @@ def normalize_to_typed_cir(fn: Function, type_map: Dict[str, CIRType]) -> bool:
                     changed = True
                     if diary:
                         diary.record_decision(fn.name, "SUBSCRIPT", f"{cont_arg}[{idx_arg}]", "subscr_fast_key", is_native=True, reason=f"Container {cont_arg} is DictType; direct key lookup", line=ins.src_line, col=ins.src_col)
+                elif (isinstance(idx_arg, str) and (idx_arg.startswith('"') or idx_arg.startswith("'")) or it == STR_TYPE) and not isinstance(cont_t, (ListType, TupleType, BytesType)):
+                    ins.op = "SUBSCR_FAST_KEY"
+                    changed = True
+                    if diary:
+                        diary.record_decision(fn.name, "SUBSCRIPT", f"{cont_arg}[{idx_arg}]", "subscr_fast_key", is_native=True, reason=f"Subscript with string key {idx_arg}; direct table key lookup", line=ins.src_line, col=ins.src_col)
                 elif is_nonneg_const:
                     ins.op = "SUBSCR_DIRECT"
                     changed = True
@@ -784,6 +789,11 @@ def normalize_to_typed_cir(fn: Function, type_map: Dict[str, CIRType]) -> bool:
                     changed = True
                     if diary:
                         diary.record_decision(fn.name, "MUTATION", f"{cont_arg}[{idx_arg}] = ...", "dict_set", is_native=True, reason=f"Container {cont_arg} is DictType; direct dict key assignment", line=ins.src_line, col=ins.src_col)
+                elif (isinstance(idx_arg, str) and (idx_arg.startswith('"') or idx_arg.startswith("'")) or it == STR_TYPE) and not isinstance(cont_t, (ListType, TupleType, BytesType)):
+                    ins.op = "STORE_SUBSCR_FAST_KEY"
+                    changed = True
+                    if diary:
+                        diary.record_decision(fn.name, "MUTATION", f"{cont_arg}[{idx_arg}] = ...", "store_subscr_fast_key", is_native=True, reason=f"Mutation with string key {idx_arg}; direct table key assignment", line=ins.src_line, col=ins.src_col)
                 elif is_nonneg_const or it == INT_TYPE:
                     ins.op = "STORE_SUBSCR_DIRECT"
                     changed = True
@@ -839,6 +849,47 @@ def normalize_to_typed_cir(fn: Function, type_map: Dict[str, CIRType]) -> bool:
                         else:
                             if diary:
                                 diary.record_decision(fn.name, "SLICE", f"{obj_arg}[{lower_arg}:{upper_arg}]", "_luthon_slice", is_native=False, reason=f"Object {obj_arg} ({obj_t}) requires general slicing with bounds checking", line=ins.src_line, col=ins.src_col)
+                elif ins.args[0] in ("_luthon_fast_str_find", "_luthon_fast_str_index") and len(ins.args) >= 3:
+                    obj_arg = ins.args[1]
+                    obj_t = type_map.get(str(obj_arg), ANY_TYPE)
+                    op_name = "STR_FIND" if ins.args[0] == "_luthon_fast_str_find" else "STR_INDEX"
+                    ins.op = op_name
+                    ins.args = list(ins.args[1:])
+                    if ins.result:
+                        type_map[str(ins.result)] = INT_TYPE
+                    changed = True
+                    if diary:
+                        diary.record_decision(
+                            fn.name,
+                            "STRING",
+                            f"{obj_arg}.{op_name.lower()}",
+                            op_name.lower(),
+                            is_native=True,
+                            reason=f"Direct string search instruction for {obj_arg} ({obj_t})",
+                            line=ins.src_line,
+                            col=ins.src_col,
+                        )
+                elif str(ins.args[0]) in attr_sources and len(ins.args) >= 2 and attr_sources[str(ins.args[0])][1] in ("find", "index"):
+                    recv_arg, attr_name = attr_sources[str(ins.args[0])]
+                    recv_t = type_map.get(str(recv_arg), ANY_TYPE)
+                    if recv_t == STR_TYPE or (isinstance(recv_arg, str) and (recv_arg.startswith('"') or recv_arg.startswith("'"))):
+                        op_name = "STR_FIND" if attr_name == "find" else "STR_INDEX"
+                        ins.op = op_name
+                        ins.args = [recv_arg] + list(ins.args[2:])
+                        if ins.result:
+                            type_map[str(ins.result)] = INT_TYPE
+                        changed = True
+                        if diary:
+                            diary.record_decision(
+                                fn.name,
+                                "STRING",
+                                f"{recv_arg}.{attr_name}",
+                                op_name.lower(),
+                                is_native=True,
+                                reason=f"Receiver {recv_arg} is concrete string; direct string search opcode",
+                                line=ins.src_line,
+                                col=ins.src_col,
+                            )
                 elif cname in ("os.path.exists", "path.exists") and len(ins.args) >= 2:
                     ins.op = "PATH_EXISTS"
                     ins.args = [ins.args[1]]

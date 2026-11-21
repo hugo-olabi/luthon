@@ -1600,6 +1600,19 @@ class IRLowerer:
                 self._emit("CALL", ["_luthon_fast_join", sep, seq], result=res)
                 return res
 
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr in ("find", "index")
+                and 1 <= len(node.args) <= 3
+                and not getattr(node, "keywords", None)
+            ):
+                obj = self.lower_expr(node.func.value)
+                call_args = [self.lower_expr(a) for a in node.args]
+                res = self._new_tmp()
+                fn_name = "_luthon_fast_str_find" if node.func.attr == "find" else "_luthon_fast_str_index"
+                self._emit("CALL", [fn_name, obj, *call_args], result=res)
+                return res
+
             if isinstance(node.func, ast.Name) and node.func.id == "super" and not node.args:
                 cur_cls = getattr(self, "_cur_class", None)
                 first_arg = getattr(self, "_cur_method_first_arg", None)
