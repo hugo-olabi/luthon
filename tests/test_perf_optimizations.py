@@ -878,4 +878,43 @@ print(f"OUT:{res[0]},{res[1]}")
     lua = transpile_ir(code, optimize=True)
     assert "[#" in lua
     assert "string.byte" in lua
+    assert "_handlers_bytes" in lua
+
+
+def test_isinstance_inlining_and_branch_type_narrowing():
+    code = """
+def sum_nodes(nodes):
+    total = 0
+    for node in nodes:
+        if isinstance(node, int):
+            total = total + node
+    return total
+
+print(f"SUM:{sum_nodes([10, 20, 30])}")
+"""
+    out = _run_lua(code)
+    assert "SUM:60" in out
+
+    lua = transpile_ir(code, optimize=True)
+    body = lua[lua.find("function sum_nodes"):lua.find("local function _luthon_module_entry")]
+    assert "type(" in body
+    assert "isinstance(" not in body
+    assert " + " in body
+    assert "_luthon_add" not in body
+
+
+def test_str_join_table_concat_specialization():
+    code = """
+def join_items(items: list):
+    return ",".join(items)
+
+print(f"RES:{join_items(['a', 'b', 'c'])}")
+"""
+    out = _run_lua(code)
+    assert "RES:a,b,c" in out
+
+    lua = transpile_ir(code, optimize=True)
+    body = lua.split("function join_items")[1].split("end")[0]
+    assert "table.concat" in body
+    assert "_luthon_fast_join" not in body
 
