@@ -177,7 +177,7 @@ class TypeInferrer:
                     self._load_sources[str(ins.result)] = str(ins.args[0])
                 elif ins.op == "GET_ATTR" and len(ins.args) >= 2 and ins.result:
                     self._attr_sources[str(ins.result)] = (str(ins.args[0]), str(ins.args[1]))
-                elif ins.op in ("SUBSCR", "SUBSCR_FAST_KEY", "GET_ITEM") and len(ins.args) >= 1 and ins.result:
+                elif ins.op in ("SUBSCR", "SUBSCR_FAST_KEY", "GET_ITEM", "BYTE_SUBSCR") and len(ins.args) >= 1 and ins.result:
                     src_tbl = str(ins.args[0])
                     resolved_tbl = self._load_sources.get(src_tbl, src_tbl)
                     self._call_table_sources[str(ins.result)] = resolved_tbl
@@ -506,12 +506,20 @@ class TypeInferrer:
                         return {cfields[attr_name]}
             return {ANY_TYPE}
 
-        elif op in ("PATH_EXISTS", "PATH_ISDIR"):
+        elif op in ("PATH_EXISTS", "PATH_ISDIR", "BYTE_CMP", "IS_INSTANCE"):
             return {BOOL_TYPE}
-        elif op in ("PATH_BASENAME", "PATH_DIRNAME", "PATH_JOIN"):
+        elif op in ("PATH_BASENAME", "PATH_DIRNAME", "PATH_JOIN", "STR_JOIN"):
             return {STR_TYPE}
         elif op in ("PATH_GETSIZE", "STR_FIND", "STR_INDEX"):
             return {INT_TYPE}
+
+        elif op == "BYTE_SUBSCR":
+            if ins.args:
+                tbl = str(ins.args[0])
+                tbl_rets = getattr(self.fn, "_dispatch_table_returns", {}) or {}
+                if tbl in tbl_rets:
+                    return {tbl_rets[tbl]}
+            return {ANY_TYPE}
 
         elif op in ("SUBSCR", "SUBSCR_DIRECT", "SUBSCR_FAST_INDEX", "SUBSCR_FAST_VAR_INDEX"):
             if len(ins.args) >= 1:
@@ -561,9 +569,9 @@ class TypeInferrer:
                     tbl_rets = getattr(self.fn, "_dispatch_table_returns", {}) or {}
                     if tbl in tbl_rets:
                         return {tbl_rets[tbl]}
-                if any(c in ("is_ipv4", "is_ipv6", "is_ip", "is_url", "is_magnet", "_socket_mod.inet_pton_bool", "os.path.exists", "path.exists", "os.path.isdir", "path.isdir") for c in c_names):
+                if any(c in ("isinstance", "_luthon_isinstance", "is_ipv4", "is_ipv6", "is_ip", "is_url", "is_magnet", "_socket_mod.inet_pton_bool", "os.path.exists", "path.exists", "os.path.isdir", "path.isdir") for c in c_names):
                     return {BOOL_TYPE}
-                if any(c in ("os.path.basename", "path.basename", "os.path.dirname", "path.dirname", "os.path.join", "path.join") for c in c_names):
+                if any(c in ("_luthon_fast_join", "os.path.basename", "path.basename", "os.path.dirname", "path.dirname", "os.path.join", "path.join") for c in c_names):
                     return {STR_TYPE}
                 if any(c in ("os.path.getsize", "path.getsize") for c in c_names):
                     return {INT_TYPE}
@@ -637,6 +645,9 @@ def normalize_to_typed_cir(fn: Function, type_map: Dict[str, CIRType]) -> bool:
     binop_add_details: Dict[str, Tuple[str, int]] = {}
     slice_sources: Dict[str, Tuple[str, Any, Any]] = {}
     module_consts: Dict[str, Any] = getattr(fn, "_module_consts", {}) or {}
+    dispatch_byte_tables: Set[str] = getattr(fn, "_dispatch_byte_tables", set()) or set()
+    is_instance_conds: Dict[str, Tuple[str, str]] = {}
+    block_narrowings: Dict[str, Dict[str, CIRType]] = {}
 
     for block in fn.blocks:
         for ins in block.instrs:
@@ -728,6 +739,63 @@ def normalize_to_typed_cir(fn: Function, type_map: Dict[str, CIRType]) -> bool:
 
     for block in fn.blocks:
         for ins in block.instrs:
+            if ins.op == "CALL" and ins.args and len(ins.args) >= 3:
+                cname = resolve_callee(str(ins.args[0]))
+                if cname in ("isinstance", "_luthon_isinstance"):
+                    val_arg = ins.args[1]
+                    cls_sym = resolve_sym(ins.args[2])
+                    cls_name = cls_sym.strip("'\"").lower()
+                    if cls_name in ("int", "str", "bytes", "list", "dict", "bool", "float", "tuple") and ins.result:
+                        is_instance_conds[str(ins.result)] = (str(val_arg), cls_name)
+            elif ins.op == "BRANCH" and len(ins.args) >= 3:
+                cond_str = str(ins.args[0])
+                if cond_str in is_instance_conds:
+                    val_var, cls_name = is_instance_conds[cond_str]
+                    narrowed_t = {
+                        "int": INT_TYPE,
+                        "float": FLOAT_TYPE,
+                        "str": STR_TYPE,
+                        "bytes": STR_TYPE,
+                        "bool": BOOL_TYPE,
+                        "list": ListType(ANY_TYPE),
+                        "dict": DictType(ANY_TYPE, ANY_TYPE),
+                        "tuple": TupleType((ANY_TYPE,)),
+                    }.get(cls_name)
+                    if narrowed_t:
+                        then_lbl = str(ins.args[1])
+                        block_narrowings.setdefault(then_lbl, {})[val_var] = narrowed_t
+                        block_narrowings.setdefault(then_lbl, {})[resolve_sym(val_var)] = narrowed_t
+            elif ins.op in ("BRANCH_TRUE",) and len(ins.args) >= 2:
+                cond_str = str(ins.args[0])
+                if cond_str in is_instance_conds:
+                    val_var, cls_name = is_instance_conds[cond_str]
+                    narrowed_t = {
+                        "int": INT_TYPE,
+                        "float": FLOAT_TYPE,
+                        "str": STR_TYPE,
+                        "bytes": STR_TYPE,
+                        "bool": BOOL_TYPE,
+                        "list": ListType(ANY_TYPE),
+                        "dict": DictType(ANY_TYPE, ANY_TYPE),
+                        "tuple": TupleType((ANY_TYPE,)),
+                    }.get(cls_name)
+                    if narrowed_t:
+                        target_lbl = str(ins.args[1])
+                        block_narrowings.setdefault(target_lbl, {})[val_var] = narrowed_t
+                        block_narrowings.setdefault(target_lbl, {})[resolve_sym(val_var)] = narrowed_t
+
+    for block in fn.blocks:
+        narrowed_vars = block_narrowings.get(block.label, {})
+        for ins in block.instrs:
+            if narrowed_vars and ins.op == "LOAD" and ins.args and ins.result:
+                var_name = str(ins.args[0])
+                if var_name in narrowed_vars:
+                    type_map[str(ins.result)] = narrowed_vars[var_name]
+            if narrowed_vars and ins.op in ("BINOP", "BINOP_DIRECT", "CMP", "CMP_DIRECT") and ins.args:
+                for a in ins.args[1:]:
+                    if str(a) in narrowed_vars:
+                        type_map[str(a)] = narrowed_vars[str(a)]
+
             if ins.op == "BINOP" and len(ins.args) >= 3:
                 binop = str(ins.args[0]).lower()
                 left_arg, right_arg = ins.args[1], ins.args[2]
@@ -846,8 +914,29 @@ def normalize_to_typed_cir(fn: Function, type_map: Dict[str, CIRType]) -> bool:
                         col=ins.src_col,
                     )
 
-            elif ins.op in ("SUBSCR", "SUBSCR_DIRECT") and len(ins.args) >= 2:
+            elif ins.op in ("SUBSCR", "SUBSCR_DIRECT", "SUBSCR_FAST_KEY") and len(ins.args) >= 2:
                 cont_arg, idx_arg = ins.args[0], ins.args[1]
+                cont_sym = resolve_sym(cont_arg)
+                if (cont_sym in dispatch_byte_tables or str(cont_arg) in dispatch_byte_tables) and check_1char_slice(idx_arg) is not None:
+                    slice_info = check_1char_slice(idx_arg)
+                    s, lower = slice_info
+                    tbl = cont_sym if cont_sym in dispatch_byte_tables else str(cont_arg)
+                    ins.op = "BYTE_SUBSCR"
+                    ins.args = [tbl, s, lower]
+                    changed = True
+                    if diary:
+                        diary.record_decision(
+                            fn.name,
+                            "SUBSCRIPT",
+                            f"{cont_arg}[{idx_arg}]",
+                            "byte_subscr",
+                            is_native=True,
+                            reason=f"Dispatch table {cont_arg} indexed with 1-character slice {idx_arg}; specialized byte array lookup",
+                            line=ins.src_line,
+                            col=ins.src_col,
+                        )
+                    continue
+
                 cont_t = type_map.get(str(cont_arg), ANY_TYPE)
                 it = type_map.get(str(idx_arg), INT_TYPE if isinstance(idx_arg, int) else ANY_TYPE)
                 is_nonneg_const = False
@@ -975,6 +1064,48 @@ def normalize_to_typed_cir(fn: Function, type_map: Dict[str, CIRType]) -> bool:
                         else:
                             if diary:
                                 diary.record_decision(fn.name, "SLICE", f"{obj_arg}[{lower_arg}:{upper_arg}]", "_luthon_slice", is_native=False, reason=f"Object {obj_arg} ({obj_t}) requires general slicing with bounds checking", line=ins.src_line, col=ins.src_col)
+                elif cname in ("isinstance", "_luthon_isinstance") and len(ins.args) >= 3:
+                    val_arg = ins.args[1]
+                    cls_sym = resolve_sym(ins.args[2])
+                    cls_name = cls_sym.strip("'\"").lower()
+                    if cls_name in ("int", "str", "bytes", "list", "dict", "bool", "float", "tuple"):
+                        ins.op = "IS_INSTANCE"
+                        ins.args = [val_arg, cls_name]
+                        if ins.result:
+                            type_map[str(ins.result)] = BOOL_TYPE
+                            is_instance_conds[str(ins.result)] = (str(val_arg), cls_name)
+                        changed = True
+                        if diary:
+                            diary.record_decision(
+                                fn.name,
+                                "TYPE_CHECK",
+                                f"isinstance({val_arg}, {cls_name})",
+                                "inlined_isinstance",
+                                is_native=True,
+                                reason=f"Builtin class {cls_name} type check inlined to direct runtime tag inspection",
+                                line=ins.src_line,
+                                col=ins.src_col,
+                            )
+                elif ins.args[0] == "_luthon_fast_join" and len(ins.args) >= 3:
+                    sep, seq = ins.args[1], ins.args[2]
+                    seq_t = type_map.get(str(seq), ANY_TYPE)
+                    if isinstance(seq_t, (ListType, TupleType)):
+                        ins.op = "STR_JOIN"
+                        ins.args = [sep, seq]
+                        if ins.result:
+                            type_map[str(ins.result)] = STR_TYPE
+                        changed = True
+                        if diary:
+                            diary.record_decision(
+                                fn.name,
+                                "STRING",
+                                f"{sep}.join({seq})",
+                                "table_concat",
+                                is_native=True,
+                                reason=f"Sequence {seq} is concrete {seq_t}; direct table.concat specialization without pcall",
+                                line=ins.src_line,
+                                col=ins.src_col,
+                            )
                 elif ins.args[0] in ("_luthon_fast_str_find", "_luthon_fast_str_index") and len(ins.args) >= 3:
                     obj_arg = ins.args[1]
                     obj_t = type_map.get(str(obj_arg), ANY_TYPE)
@@ -1080,7 +1211,25 @@ def normalize_to_typed_cir(fn: Function, type_map: Dict[str, CIRType]) -> bool:
 
             elif ins.op == "BRANCH" and len(ins.args) >= 3:
                 cond_arg = ins.args[0]
-                cond_t = type_map.get(str(cond_arg), ANY_TYPE)
+                cond_str = str(cond_arg)
+                if cond_str in is_instance_conds:
+                    val_var, cls_name = is_instance_conds[cond_str]
+                    narrowed_t = {
+                        "int": INT_TYPE,
+                        "float": FLOAT_TYPE,
+                        "str": STR_TYPE,
+                        "bytes": STR_TYPE,
+                        "bool": BOOL_TYPE,
+                        "list": ListType(ANY_TYPE),
+                        "dict": DictType(ANY_TYPE, ANY_TYPE),
+                        "tuple": TupleType((ANY_TYPE,)),
+                    }.get(cls_name)
+                    if narrowed_t:
+                        then_lbl = str(ins.args[1])
+                        block_narrowings.setdefault(then_lbl, {})[val_var] = narrowed_t
+                        block_narrowings.setdefault(then_lbl, {})[resolve_sym(val_var)] = narrowed_t
+
+                cond_t = type_map.get(cond_str, ANY_TYPE)
                 if cond_t == BOOL_TYPE and len(ins.args) == 3:
                     ins.args.append("bool")
                     changed = True
@@ -1107,7 +1256,25 @@ def normalize_to_typed_cir(fn: Function, type_map: Dict[str, CIRType]) -> bool:
 
             elif ins.op in ("BRANCH_TRUE", "BRANCH_FALSE") and len(ins.args) >= 2:
                 cond_arg = ins.args[0]
-                cond_t = type_map.get(str(cond_arg), ANY_TYPE)
+                cond_str = str(cond_arg)
+                if ins.op == "BRANCH_TRUE" and cond_str in is_instance_conds:
+                    val_var, cls_name = is_instance_conds[cond_str]
+                    narrowed_t = {
+                        "int": INT_TYPE,
+                        "float": FLOAT_TYPE,
+                        "str": STR_TYPE,
+                        "bytes": STR_TYPE,
+                        "bool": BOOL_TYPE,
+                        "list": ListType(ANY_TYPE),
+                        "dict": DictType(ANY_TYPE, ANY_TYPE),
+                        "tuple": TupleType((ANY_TYPE,)),
+                    }.get(cls_name)
+                    if narrowed_t:
+                        target_lbl = str(ins.args[1])
+                        block_narrowings.setdefault(target_lbl, {})[val_var] = narrowed_t
+                        block_narrowings.setdefault(target_lbl, {})[resolve_sym(val_var)] = narrowed_t
+
+                cond_t = type_map.get(cond_str, ANY_TYPE)
                 if cond_t == BOOL_TYPE and len(ins.args) == 2:
                     ins.args.append("bool")
                     changed = True
@@ -1131,6 +1298,11 @@ def normalize_to_typed_cir(fn: Function, type_map: Dict[str, CIRType]) -> bool:
                 else:
                     if diary:
                         diary.record_decision(fn.name, "BRANCH", f"if {cond_arg}", "_luthon_truthy", is_native=False, reason=f"Condition {cond_arg} has type {cond_t}; requires Python truthiness evaluation", line=ins.src_line, col=ins.src_col)
+
+            if narrowed_vars and block.instrs and block.instrs[-1].op == "JUMP" and block.instrs[-1].args:
+                target_lbl = str(block.instrs[-1].args[0])
+                for k, v in narrowed_vars.items():
+                    block_narrowings.setdefault(target_lbl, {})[k] = v
 
     return changed
 
@@ -1837,6 +2009,7 @@ def optimize_cir(module: Module, dump_vectorization: bool = False) -> Module:
     # 1.6 Dispatch table analysis & parameter type seeding
     dispatch_table_returns: Dict[str, CIRType] = {}
     dispatch_func_param_types: Dict[str, Dict[str, CIRType]] = {}
+    dispatch_byte_tables: Set[str] = set()
     if entry_fn:
         tbl_assigns: Dict[str, List[Tuple[Any, str]]] = {}
         load_srcs: Dict[str, str] = {}
@@ -1852,6 +2025,37 @@ def optimize_cir(module: Module, dump_vectorization: bool = False) -> Module:
                     key = const_srcs.get(str(ins.args[1]), load_srcs.get(str(ins.args[1]), str(ins.args[1])))
                     val = load_srcs.get(str(ins.args[2]), str(ins.args[2]))
                     tbl_assigns.setdefault(tbl, []).append((key, val))
+
+        for tbl, assigns in tbl_assigns.items():
+            if tbl.startswith("_") or not tbl.isidentifier():
+                continue
+            resolved_keys = []
+            for k, _ in assigns:
+                actual_k = k
+                if isinstance(actual_k, str) and actual_k in module_consts:
+                    actual_k = module_consts[actual_k]
+                resolved_keys.append(actual_k)
+            if not resolved_keys or not all(isinstance(k, (str, bytes)) and len(k) == 1 for k in resolved_keys):
+                continue
+            all_callables = all(
+                val in func_map or val in fn_returns or val in all_fn_names or f"{val}.__init__" in all_fn_names
+                for _, val in assigns
+            )
+            if all_callables:
+                dispatch_byte_tables.add(tbl)
+
+        for tbl in sorted(dispatch_byte_tables):
+            last_target_b = None
+            last_target_idx = -1
+            for b in entry_fn.blocks:
+                for idx, ins in enumerate(b.instrs):
+                    if ins.op in ("STORE_SUBSCR", "SET_ITEM") and len(ins.args) >= 3:
+                        t = load_srcs.get(str(ins.args[0]), str(ins.args[0]))
+                        if t == tbl:
+                            last_target_b = b
+                            last_target_idx = idx
+            if last_target_b is not None:
+                last_target_b.instrs.insert(last_target_idx + 1, Instr("POPULATE_BYTE_DISPATCH", [tbl]))
 
         for tbl, assigns in tbl_assigns.items():
             func_rets = [fn_returns.get(val) for _, val in assigns if val in fn_returns]
@@ -1914,6 +2118,7 @@ def optimize_cir(module: Module, dump_vectorization: bool = False) -> Module:
         for fn in module.functions:
             setattr(fn, "_all_fn_names", all_fn_names)
             setattr(fn, "_dispatch_table_returns", dispatch_table_returns)
+            setattr(fn, "_dispatch_byte_tables", dispatch_byte_tables)
             setattr(fn, "_module_consts", module_consts)
             if "." in fn.name and fn.name.endswith(".__init__"):
                 cls_name = fn.name.rsplit(".__init__", 1)[0]
@@ -1944,6 +2149,7 @@ def optimize_cir(module: Module, dump_vectorization: bool = False) -> Module:
         for caller in module.functions:
             setattr(caller, "_all_fn_names", all_fn_names)
             setattr(caller, "_dispatch_table_returns", dispatch_table_returns)
+            setattr(caller, "_dispatch_byte_tables", dispatch_byte_tables)
             setattr(caller, "_module_consts", module_consts)
             caller_extra = _merge_param_types(
                 dispatch_func_param_types.get(caller.name, {}),
@@ -2032,11 +2238,13 @@ def optimize_cir(module: Module, dump_vectorization: bool = False) -> Module:
             break
 
     # 2. Per-function CIR normalization and pattern fusion
+    setattr(module, "dispatch_byte_tables", dispatch_byte_tables)
     for fn in module.functions:
         setattr(fn, "_module_types", module_types)
         setattr(fn, "_module_consts", module_consts)
         setattr(fn, "_fn_returns", fn_returns)
         setattr(fn, "_dispatch_table_returns", dispatch_table_returns)
+        setattr(fn, "_dispatch_byte_tables", dispatch_byte_tables)
         setattr(fn, "_class_field_types", class_field_types)
         setattr(fn, "_all_fn_names", all_fn_names)
         extra_params = _merge_param_types(

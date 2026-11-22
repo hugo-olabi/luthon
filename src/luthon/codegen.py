@@ -171,6 +171,41 @@ def _emit(ins):
             except (ValueError, TypeError):
                 l_expr = f"({lower} + 1)"
         return f"{ins.result} = (string.byte({s}, {l_expr}) {mapped_op} {ord_c})"
+    if o == "BYTE_SUBSCR":
+        tbl = ins.args[0]
+        s = ins.args[1]
+        lower = ins.args[2]
+        if lower in ("nil", None):
+            l_expr = "1"
+        else:
+            try:
+                l_int = int(lower)
+                l_expr = str(l_int + 1)
+            except (ValueError, TypeError):
+                l_expr = f"({lower} + 1)"
+        return f"{ins.result} = _{tbl}_bytes[(string.byte({s}, {l_expr}) or 0)]"
+    if o == "IS_INSTANCE":
+        val = str(ins.args[0])
+        cls = str(ins.args[1]).lower()
+        if cls in ("int", "integer"):
+            return f"{ins.result} = (type({val}) == 'number' or type({val}) == 'boolean')"
+        elif cls == "float":
+            return f"{ins.result} = (type({val}) == 'number')"
+        elif cls in ("str", "bytes", "string"):
+            return f"{ins.result} = (type({val}) == 'string')"
+        elif cls in ("bool", "boolean"):
+            return f"{ins.result} = (type({val}) == 'boolean')"
+        elif cls == "list":
+            return f"{ins.result} = (type({val}) == 'table' and (getmetatable({val}) == _list_mt or getmetatable({val}) == _G._list_mt or (getmetatable({val}) and getmetatable({val}).__list__)))"
+        elif cls == "dict":
+            return f"{ins.result} = (type({val}) == 'table' and (getmetatable({val}) == _dict_mt or getmetatable({val}) == _G._dict_mt or (getmetatable({val}) and getmetatable({val}).__dict__)))"
+        elif cls == "tuple":
+            return f"{ins.result} = (type({val}) == 'table' and (getmetatable({val}) == _tuple_mt or getmetatable({val}) == _G._tuple_mt or (getmetatable({val}) and getmetatable({val}).__tuple__)))"
+        else:
+            return f"{ins.result} = isinstance({val}, {cls})"
+    if o == "POPULATE_BYTE_DISPATCH":
+        tbl = str(ins.args[0])
+        return f"for _k, _v in pairs({tbl} or {{}}) do if type(_k) == 'string' and #_k == 1 then _{tbl}_bytes[string.byte(_k)] = _v end end; _G._{tbl}_bytes = _{tbl}_bytes"
     if o == "CALL":
         args = ", ".join(str(a) for a in ins.args[1:])
         if ins.result:
@@ -356,6 +391,9 @@ end"""
         l_expr = "1" if l in ("nil", None) else f"({l} + 1)"
         u_expr = "" if u in ("nil", None) else f", {u}"
         return f"{ins.result} = string.sub({s}, {l_expr}{u_expr})"
+    if o == "STR_JOIN":
+        sep, seq = ins.args[0], ins.args[1]
+        return f"{ins.result} = table.concat({seq}, {sep})"
     if o == "DICT_COUNTER_INC":
         d_name, k_name, step_val = ins.args[0], ins.args[1], ins.args[2]
         return f"{d_name}[{k_name}] = ({d_name}[{k_name}] or 0) + {step_val}"
@@ -481,13 +519,24 @@ def _get_ins_reads(ins):
         for a in ins.args:
             if isinstance(a, str):
                 reads.append(a)
-    elif op == "BYTE_CMP":
+    elif op in ("BYTE_CMP", "BYTE_SUBSCR"):
         s = ins.args[1]
         lower = ins.args[2]
         if isinstance(s, str):
             reads.append(s)
         if isinstance(lower, str):
             reads.append(lower)
+    elif op == "IS_INSTANCE":
+        val = ins.args[0]
+        if isinstance(val, str):
+            reads.append(val)
+    elif op == "STR_JOIN":
+        sep = ins.args[0]
+        seq = ins.args[1]
+        if isinstance(sep, str):
+            reads.append(sep)
+        if isinstance(seq, str):
+            reads.append(seq)
     elif op == "LIST_APPEND":
         for a in ins.args:
             if isinstance(a, str):
@@ -525,6 +574,7 @@ def _get_ins_writes(ins):
 
 
 def generate(module, sourcemap=None):
+    dispatch_byte_tables = getattr(module, "dispatch_byte_tables", set()) or set()
     out = [
         "local _bit_band, _bit_bor, _bit_bxor, _bit_lshift, _bit_rshift = bit.band, bit.bor, bit.bxor, bit.lshift, bit.rshift",
         "local _math_floor, _math_abs, _math_min, _math_max = math.floor, math.abs, math.min, math.max",
@@ -619,6 +669,8 @@ def generate(module, sourcemap=None):
         "  }",
         "end",
     ]
+    for tbl in sorted(dispatch_byte_tables):
+        out.append(f"local _{tbl}_bytes = {{}}")
     fn_map = {fn.name: fn for fn in module.functions}
     _fnames = {f.name for f in module.functions}
     # hoist class tables for dotted method names and MAKE_CLASS statements
@@ -935,6 +987,9 @@ def generate(module, sourcemap=None):
                     )
                     lines.extend(child_lines)
                 else:
+                    if (getattr(fn, "is_entry_point", False) or fn.name == "main") and ins.op == "RETURN":
+                        for tbl in sorted(dispatch_byte_tables):
+                            lines.append(f"{indent}  for _k, _v in pairs({tbl} or {{}}) do if type(_k) == 'string' and #_k == 1 then _{tbl}_bytes[string.byte(_k)] = _v end end; _G._{tbl}_bytes = _{tbl}_bytes")
                     gen_line = base_line_offset + len(pre_lines) + len(lines) + 1
                     if sourcemap is not None and getattr(ins, "src_line", 0) > 0:
                         src_file = sourcemap.file or (sourcemap.sources[0] if sourcemap.sources else "")
@@ -946,6 +1001,9 @@ def generate(module, sourcemap=None):
                             src_file=src_file,
                         )
                     lines.append(f"{indent}  " + _emit(ins))
+        if getattr(fn, "is_entry_point", False) or fn.name == "main":
+            for tbl in sorted(dispatch_byte_tables):
+                lines.append(f"{indent}  for _k, _v in pairs({tbl} or {{}}) do if type(_k) == 'string' and #_k == 1 then _{tbl}_bytes[string.byte(_k)] = _v end end; _G._{tbl}_bytes = _{tbl}_bytes")
         lines.append(f"{indent}end")
         return pre_lines + lines
 

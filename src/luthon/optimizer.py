@@ -51,7 +51,7 @@ def _is_tmp(s: Any) -> bool:
     return False
 
 # Operations with no side effects whose results can be dropped if unused
-_PURE_OPS = {"CONST", "LOAD", "BINOP", "BINOP_DIRECT", "UNOP", "CMP", "CMP_DIRECT", "BYTE_CMP", "GET_ATTR", "SLICE_STR", "STR_FIND", "SUBSCR_FAST_KEY", "SUBSCR_FAST_INDEX", "SUBSCR_FAST_VAR_INDEX", "PATH_EXISTS", "PATH_ISDIR", "PATH_BASENAME", "PATH_DIRNAME", "PATH_GETSIZE", "PATH_JOIN"}
+_PURE_OPS = {"CONST", "LOAD", "BINOP", "BINOP_DIRECT", "UNOP", "CMP", "CMP_DIRECT", "BYTE_CMP", "BYTE_SUBSCR", "IS_INSTANCE", "STR_JOIN", "GET_ATTR", "SLICE_STR", "STR_FIND", "SUBSCR_FAST_KEY", "SUBSCR_FAST_INDEX", "SUBSCR_FAST_VAR_INDEX", "PATH_EXISTS", "PATH_ISDIR", "PATH_BASENAME", "PATH_DIRNAME", "PATH_GETSIZE", "PATH_JOIN"}
 
 
 def constant_fold_function(fn: Function) -> bool:
@@ -619,7 +619,7 @@ def loop_invariant_code_motion_function(fn: Function) -> bool:
                     loop_defs.add(str(ins.args[0]))
 
         # 3. Iteratively hoist invariant instructions
-        hoist_ops = {"CONST", "LOAD", "BINOP", "BINOP_DIRECT", "UNOP", "CMP", "CMP_DIRECT", "BYTE_CMP", "GET_ATTR", "SUBSCR_DIRECT", "SUBSCR_FAST_INDEX", "SUBSCR_FAST_VAR_INDEX", "SUBSCR_FAST_KEY", "SLICE_STR", "STR_FIND", "PATH_EXISTS", "PATH_ISDIR", "PATH_BASENAME", "PATH_DIRNAME", "PATH_GETSIZE", "PATH_JOIN"}
+        hoist_ops = {"CONST", "LOAD", "BINOP", "BINOP_DIRECT", "UNOP", "CMP", "CMP_DIRECT", "BYTE_CMP", "BYTE_SUBSCR", "IS_INSTANCE", "STR_JOIN", "GET_ATTR", "SUBSCR_DIRECT", "SUBSCR_FAST_INDEX", "SUBSCR_FAST_VAR_INDEX", "SUBSCR_FAST_KEY", "SLICE_STR", "STR_FIND", "PATH_EXISTS", "PATH_ISDIR", "PATH_BASENAME", "PATH_DIRNAME", "PATH_GETSIZE", "PATH_JOIN"}
         hoisted_any = True
         while hoisted_any:
             hoisted_any = False
@@ -641,7 +641,15 @@ def loop_invariant_code_motion_function(fn: Function) -> bool:
                                 if isinstance(arg, str) and arg in loop_defs:
                                     is_invariant = False
                                     break
-                        elif ins.op in ("UNOP", "GET_ATTR", "SUBSCR_DIRECT", "SUBSCR_FAST_INDEX", "SUBSCR_FAST_VAR_INDEX", "SUBSCR_FAST_KEY", "SLICE_STR", "STR_FIND", "PATH_EXISTS", "PATH_ISDIR", "PATH_BASENAME", "PATH_DIRNAME", "PATH_GETSIZE", "PATH_JOIN") and ins.args:
+                        elif ins.op == "BYTE_SUBSCR" and len(ins.args) >= 3:
+                            for arg in ins.args[1:]:
+                                if isinstance(arg, str) and arg in loop_defs:
+                                    is_invariant = False
+                                    break
+                        elif ins.op == "IS_INSTANCE" and len(ins.args) >= 1:
+                            if isinstance(ins.args[0], str) and ins.args[0] in loop_defs:
+                                is_invariant = False
+                        elif ins.op in ("STR_JOIN", "UNOP", "GET_ATTR", "SUBSCR_DIRECT", "SUBSCR_FAST_INDEX", "SUBSCR_FAST_VAR_INDEX", "SUBSCR_FAST_KEY", "SLICE_STR", "STR_FIND", "PATH_EXISTS", "PATH_ISDIR", "PATH_BASENAME", "PATH_DIRNAME", "PATH_GETSIZE", "PATH_JOIN") and ins.args:
                             for arg in ins.args:
                                 if isinstance(arg, str) and arg in loop_defs:
                                     is_invariant = False
@@ -1082,6 +1090,22 @@ def allocate_registers_function(fn: Function, max_local_registers: int = 140) ->
                 tgt = ins.args[0]
                 if isinstance(tgt, str) and tgt in reg_map:
                     ins.args[0] = reg_map[tgt]
+            elif ins.op == "BYTE_SUBSCR" and len(ins.args) >= 3:
+                if ins.result and ins.result in reg_map:
+                    ins.result = reg_map[ins.result]
+                ins.args[1] = reg_map.get(ins.args[1], ins.args[1]) if isinstance(ins.args[1], str) else ins.args[1]
+                ins.args[2] = reg_map.get(ins.args[2], ins.args[2]) if isinstance(ins.args[2], str) else ins.args[2]
+            elif ins.op == "IS_INSTANCE" and len(ins.args) >= 2:
+                if ins.result and ins.result in reg_map:
+                    ins.result = reg_map[ins.result]
+                ins.args[0] = reg_map.get(ins.args[0], ins.args[0]) if isinstance(ins.args[0], str) else ins.args[0]
+            elif ins.op == "STR_JOIN" and len(ins.args) >= 2:
+                if ins.result and ins.result in reg_map:
+                    ins.result = reg_map[ins.result]
+                ins.args[0] = reg_map.get(ins.args[0], ins.args[0]) if isinstance(ins.args[0], str) else ins.args[0]
+                ins.args[1] = reg_map.get(ins.args[1], ins.args[1]) if isinstance(ins.args[1], str) else ins.args[1]
+            elif ins.op == "POPULATE_BYTE_DISPATCH":
+                pass
             else:
                 if ins.result and ins.result in reg_map:
                     ins.result = reg_map[ins.result]

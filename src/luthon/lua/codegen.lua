@@ -251,6 +251,45 @@ local function _emit(ins)
       end
     end
     return ins.result .. " = (string.byte(" .. tostring(s) .. ", " .. l_expr .. ") " .. mapped_op .. " " .. tostring(ord_c) .. ")"
+  elseif o == "BYTE_SUBSCR" then
+    local tbl = args[1]
+    local s = args[2]
+    local lower = args[3]
+    local l_expr
+    if lower == "nil" or lower == nil then
+      l_expr = "1"
+    else
+      local num = tonumber(lower)
+      if num ~= nil then
+        l_expr = tostring(num + 1)
+      else
+        l_expr = "(" .. tostring(lower) .. " + 1)"
+      end
+    end
+    return ins.result .. " = _" .. tostring(tbl) .. "_bytes[(string.byte(" .. tostring(s) .. ", " .. l_expr .. ") or 0)]"
+  elseif o == "IS_INSTANCE" then
+    local val = tostring(args[1])
+    local cls = tostring(args[2]):lower()
+    if cls == "int" or cls == "integer" then
+      return ins.result .. " = (type(" .. val .. ") == 'number' or type(" .. val .. ") == 'boolean')"
+    elseif cls == "float" then
+      return ins.result .. " = (type(" .. val .. ") == 'number')"
+    elseif cls == "str" or cls == "bytes" or cls == "string" then
+      return ins.result .. " = (type(" .. val .. ") == 'string')"
+    elseif cls == "bool" or cls == "boolean" then
+      return ins.result .. " = (type(" .. val .. ") == 'boolean')"
+    elseif cls == "list" then
+      return ins.result .. " = (type(" .. val .. ") == 'table' and (getmetatable(" .. val .. ") == _list_mt or getmetatable(" .. val .. ") == _G._list_mt or (getmetatable(" .. val .. ") and getmetatable(" .. val .. ").__list__)))"
+    elseif cls == "dict" then
+      return ins.result .. " = (type(" .. val .. ") == 'table' and (getmetatable(" .. val .. ") == _dict_mt or getmetatable(" .. val .. ") == _G._dict_mt or (getmetatable(" .. val .. ") and getmetatable(" .. val .. ").__dict__)))"
+    elseif cls == "tuple" then
+      return ins.result .. " = (type(" .. val .. ") == 'table' and (getmetatable(" .. val .. ") == _tuple_mt or getmetatable(" .. val .. ") == _G._tuple_mt or (getmetatable(" .. val .. ") and getmetatable(" .. val .. ").__tuple__)))"
+    else
+      return ins.result .. " = isinstance(" .. val .. ", " .. cls .. ")"
+    end
+  elseif o == "POPULATE_BYTE_DISPATCH" then
+    local tbl = tostring(args[1])
+    return "for _k, _v in pairs(" .. tbl .. " or {}) do if type(_k) == 'string' and #_k == 1 then _" .. tbl .. "_bytes[string.byte(_k)] = _v end end; _G._" .. tbl .. "_bytes = _" .. tbl .. "_bytes"
   elseif o == "CMP" then
     local c = _CMP_MAP[args[1]] or args[1]
     if c == "_luthon_in" or c == "_luthon_not_in" then
@@ -430,6 +469,10 @@ local function _emit(ins)
     local l_expr = (l == "nil" or l == nil) and "1" or ("(" .. l .. " + 1)")
     local u_expr = (u == "nil" or u == nil) and "" or (", " .. u)
     return ins.result .. " = string.sub(" .. s .. ", " .. l_expr .. u_expr .. ")"
+  elseif o == "STR_JOIN" then
+    local sep = tostring(args[1])
+    local seq = tostring(args[2])
+    return ins.result .. " = table.concat(" .. seq .. ", " .. sep .. ")"
   elseif o == "NEXT" then
     return ins.result .. " = " .. args[1] .. "()"
   elseif o == "SELECT" then
@@ -453,6 +496,11 @@ function M.generate(module, skip_prelude, sourcemap)
   }
   if not skip_prelude then
     table.insert(out, 1, M.prelude())
+  end
+
+  local dispatch_byte_tables = module.dispatch_byte_tables or {}
+  for _, tbl in ipairs(dispatch_byte_tables) do
+    table.insert(out, "local _" .. tbl .. "_bytes = {}")
   end
 
   -- Collect function names for upvalue propagation
@@ -816,6 +864,11 @@ function M.generate(module, skip_prelude, sourcemap)
           end
           table.insert(out, indent .. "  " .. _emit(ins))
         end
+      end
+    end
+    if fn.name == "main" or fn.is_entry_point then
+      for _, tbl in ipairs(dispatch_byte_tables) do
+        table.insert(out, indent .. "  for _k, _v in pairs(" .. tbl .. " or {}) do if type(_k) == 'string' and #_k == 1 then _" .. tbl .. "_bytes[string.byte(_k)] = _v end end; _G._" .. tbl .. "_bytes = _" .. tbl .. "_bytes")
       end
     end
     table.insert(out, indent .. "end")
