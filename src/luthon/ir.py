@@ -421,6 +421,131 @@ class IRLowerer:
                 self._cur_block = self._new_block(end_lbl)
                 return
 
+            is_range_loop = False
+            step_const = 1
+            if (
+                isinstance(node.iter, ast.Call)
+                and isinstance(node.iter.func, ast.Name)
+                and node.iter.func.id == "range"
+                and not getattr(node.iter, "keywords", None)
+                and 1 <= len(node.iter.args) <= 3
+                and isinstance(node.target, ast.Name)
+                and not getattr(node, "orelse", None)
+            ):
+                if len(node.iter.args) == 3:
+                    step_arg = node.iter.args[2]
+                    if isinstance(step_arg, ast.Constant) and isinstance(step_arg.value, int) and step_arg.value != 0:
+                        is_range_loop = True
+                        step_const = step_arg.value
+                    elif isinstance(step_arg, ast.UnaryOp) and isinstance(step_arg.op, ast.USub) and isinstance(step_arg.operand, ast.Constant) and isinstance(step_arg.operand.value, int):
+                        is_range_loop = True
+                        step_const = -step_arg.operand.value
+                else:
+                    is_range_loop = True
+                    step_const = 1
+
+            if is_range_loop:
+                args = node.iter.args
+                if len(args) == 1:
+                    start_tmp = self._new_tmp()
+                    self._emit("CONST", [0], result=start_tmp)
+                    stop_tmp = self.lower_expr(args[0])
+                else:
+                    start_tmp = self.lower_expr(args[0])
+                    stop_tmp = self.lower_expr(args[1])
+                step_tmp = self._new_tmp()
+                self._emit("CONST", [step_const], result=step_tmp)
+
+                cur_tmp = self._new_tmp()
+                self._emit("MOVE", [start_tmp], result=cur_tmp)
+
+                cond_lbl = self._new_label("forcond")
+                body_lbl = self._new_label("forbody")
+                step_lbl = self._new_label("forstep")
+                end_lbl = self._new_label("forend")
+                self._break_stack.append(end_lbl)
+                self._continue_stack.append(step_lbl)
+                self._emit("JUMP", [cond_lbl])
+
+                self._cur_block = self._new_block(cond_lbl)
+                cmp_tmp = self._new_tmp()
+                cmp_op = "lt" if step_const > 0 else "gt"
+                self._emit("CMP_DIRECT", [cmp_op, cur_tmp, stop_tmp], result=cmp_tmp)
+                self._emit("BRANCH", [cmp_tmp, body_lbl, end_lbl])
+
+                self._cur_block = self._new_block(body_lbl)
+                safe_target = _safe_var(node.target.id)
+                if self._cur_fn is not None and (node.target.id in getattr(self._cur_fn, "cellvars", []) or node.target.id in getattr(self._cur_fn, "freevars", [])):
+                    self._emit("CELL_SET", [safe_target, cur_tmp])
+                else:
+                    self._emit("STORE", [safe_target, cur_tmp])
+
+                for s in node.body:
+                    self.lower_stmt(s)
+                self._emit("JUMP", [step_lbl])
+
+                self._cur_block = self._new_block(step_lbl)
+                self._emit("BINOP", ["add", cur_tmp, step_tmp], result=cur_tmp)
+                self._emit("JUMP", [cond_lbl])
+
+                if self._break_stack:
+                    self._break_stack.pop()
+                if self._continue_stack:
+                    self._continue_stack.pop()
+                self._cur_block = self._new_block(end_lbl)
+                return
+
+            is_seq_literal = (
+                isinstance(node.iter, (ast.List, ast.Tuple))
+                and isinstance(node.target, ast.Name)
+                and not getattr(node, "orelse", None)
+            )
+            if is_seq_literal:
+                seq_tmp = self.lower_expr(node.iter)
+                idx_tmp = self._new_tmp()
+                self._emit("CONST", [0], result=idx_tmp)
+                len_tmp = self._new_tmp()
+                self._emit("CALL", ["_luthon_raw_len", seq_tmp], result=len_tmp)
+
+                cond_lbl = self._new_label("forcond")
+                body_lbl = self._new_label("forbody")
+                step_lbl = self._new_label("forstep")
+                end_lbl = self._new_label("forend")
+                self._break_stack.append(end_lbl)
+                self._continue_stack.append(step_lbl)
+                self._emit("JUMP", [cond_lbl])
+
+                self._cur_block = self._new_block(cond_lbl)
+                cmp_tmp = self._new_tmp()
+                self._emit("CMP_DIRECT", ["ge", idx_tmp, len_tmp], result=cmp_tmp)
+                self._emit("BRANCH", [cmp_tmp, end_lbl, body_lbl])
+
+                self._cur_block = self._new_block(body_lbl)
+                elem_tmp = self._new_tmp()
+                self._emit("SUBSCR_FAST_INDEX", [seq_tmp, idx_tmp], result=elem_tmp)
+                safe_target = _safe_var(node.target.id)
+                if self._cur_fn is not None and (node.target.id in getattr(self._cur_fn, "cellvars", []) or node.target.id in getattr(self._cur_fn, "freevars", [])):
+                    self._emit("CELL_SET", [safe_target, elem_tmp])
+                else:
+                    self._emit("STORE", [safe_target, elem_tmp])
+
+                for s in node.body:
+                    self.lower_stmt(s)
+                self._emit("JUMP", [step_lbl])
+
+                self._cur_block = self._new_block(step_lbl)
+                one_tmp = self._new_tmp()
+                self._emit("CONST", [1], result=one_tmp)
+                self._emit("BINOP", ["add", idx_tmp, one_tmp], result=idx_tmp)
+                self._emit("JUMP", [cond_lbl])
+
+                if self._break_stack:
+                    self._break_stack.pop()
+                if self._continue_stack:
+                    self._continue_stack.pop()
+                self._cur_block = self._new_block(end_lbl)
+                return
+
             iter_tmp = self._new_tmp()
             self._emit("CALL", ["iter", self.lower_expr(node.iter)], result=iter_tmp)
             cond_lbl = self._new_label("forcond")
