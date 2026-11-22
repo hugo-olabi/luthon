@@ -468,7 +468,7 @@ class TypeInferrer:
         elif op == "MAKE_DICT":
             return {DictType(ANY_TYPE, ANY_TYPE)}
 
-        elif op == "MAKE_TUPLE":
+        elif op in ("MAKE_TUPLE", "MAKE_2TUPLE"):
             elts = tuple(self._get_type(a) for a in ins.args)
             return {TupleType(elts)}
 
@@ -646,6 +646,7 @@ def normalize_to_typed_cir(fn: Function, type_map: Dict[str, CIRType]) -> bool:
     slice_sources: Dict[str, Tuple[str, Any, Any]] = {}
     module_consts: Dict[str, Any] = getattr(fn, "_module_consts", {}) or {}
     dispatch_byte_tables: Set[str] = getattr(fn, "_dispatch_byte_tables", set()) or set()
+    is_dispatch_2tuple: bool = getattr(fn, "_is_dispatch_2tuple", False)
     is_instance_conds: Dict[str, Tuple[str, str]] = {}
     block_narrowings: Dict[str, Dict[str, CIRType]] = {}
 
@@ -1208,6 +1209,31 @@ def normalize_to_typed_cir(fn: Function, type_map: Dict[str, CIRType]) -> bool:
                                 line=ins.src_line,
                                 col=ins.src_col,
                             )
+                elif (ins.args[0] == "_seq_extend" and len(ins.args) >= 3) or (
+                    str(ins.args[0]) in attr_sources and attr_sources[str(ins.args[0])][1] == "extend" and len(ins.args) >= 3
+                ):
+                    if ins.args[0] == "_seq_extend":
+                        obj_arg, seq_arg = ins.args[1], ins.args[2]
+                    else:
+                        obj_arg = ins.args[1]
+                        seq_arg = ins.args[2]
+                    obj_t = type_map.get(str(obj_arg), ANY_TYPE)
+                    if isinstance(obj_t, ListType):
+                        ins.op = "LIST_EXTEND"
+                        ins.args = [obj_arg, seq_arg]
+                        ins.result = None
+                        changed = True
+                        if diary:
+                            diary.record_decision(
+                                fn.name,
+                                "LIST",
+                                f"{obj_arg}.extend({seq_arg})",
+                                "list_extend_fast",
+                                is_native=True,
+                                reason=f"Object {obj_arg} is concrete ListType; inlined direct sequence copy loop",
+                                line=ins.src_line,
+                                col=ins.src_col,
+                            )
 
             elif ins.op == "BRANCH" and len(ins.args) >= 3:
                 cond_arg = ins.args[0]
@@ -1298,6 +1324,10 @@ def normalize_to_typed_cir(fn: Function, type_map: Dict[str, CIRType]) -> bool:
                 else:
                     if diary:
                         diary.record_decision(fn.name, "BRANCH", f"if {cond_arg}", "_luthon_truthy", is_native=False, reason=f"Condition {cond_arg} has type {cond_t}; requires Python truthiness evaluation", line=ins.src_line, col=ins.src_col)
+
+            elif ins.op == "MAKE_TUPLE" and len(ins.args) == 2 and is_dispatch_2tuple:
+                ins.op = "MAKE_2TUPLE"
+                changed = True
 
             if narrowed_vars and block.instrs and block.instrs[-1].op == "JUMP" and block.instrs[-1].args:
                 target_lbl = str(block.instrs[-1].args[0])
@@ -1450,6 +1480,7 @@ class VectorizationRecord:
     source_arrays: List[str] = field(default_factory=list)
     scalar_operands: List[str] = field(default_factory=list)
     reduction_var: Optional[str] = None
+    loop_blocks: Set[str] = field(default_factory=set)
 
 
 _VECTORIZATION_RECORDS: List[VectorizationRecord] = []
@@ -1568,7 +1599,7 @@ def analyze_loop_vectorizability(
                 elif len(range_call.args) >= 3:
                     upper_bound = str(range_call.args[2])
     else:
-        # Pattern B: while i < n loop
+        # Pattern B: while i < n loop / for-range induction loop
         cmp_ins = next((ins for ins in header_blk.instrs if ins.op in ("CMP", "CMP_DIRECT") and ins.args and ins.args[0] in ("lt", "<")), None)
         branch_ins = next((ins for ins in header_blk.instrs if ins.op == "BRANCH"), None)
         if cmp_ins and branch_ins and len(cmp_ins.args) >= 3 and len(branch_ins.args) >= 3:
@@ -1576,6 +1607,11 @@ def analyze_loop_vectorizability(
             upper_bound = str(cmp_ins.args[2])
             body_lbl = branch_ins.args[1]
             exit_lbl = branch_ins.args[2]
+            body_blk = next((b for b in fn.blocks if b.label == body_lbl), None)
+            if body_blk:
+                store_ins = next((ins for ins in body_blk.instrs if ins.op in ("STORE", "CELL_SET") and len(ins.args) >= 2 and ins.args[1] == ind_var), None)
+                if store_ins:
+                    ind_var = str(store_ins.args[0])
 
     if not ind_var or not upper_bound:
         return VectorizationRecord(fn.name, header_lbl, "REJECTED", reason="Could not detect affine induction variable with unit stride and known upper bound", line_number=line_no)
@@ -1725,6 +1761,7 @@ def analyze_loop_vectorizability(
         source_arrays=source_arrays,
         scalar_operands=scalar_operands,
         reduction_var=reduction_var,
+        loop_blocks=set(loop_blocks),
     )
 
 
@@ -1774,8 +1811,9 @@ def strip_mine_loop(fn: Function, rec: VectorizationRecord) -> bool:
     peel_blk = Block(label=peel_lbl, instrs=peel_instrs)
 
     # Re-route entry/pre-header jumps from header_blk.label to peel_lbl
+    loop_blocks = rec.loop_blocks or {rec.loop_header, rec.body_label}
     for b in fn.blocks:
-        if b.label != rec.loop_header and b.label != rec.body_label:
+        if b.label not in loop_blocks:
             for ins in b.instrs:
                 if ins.op == "JUMP" and ins.args and ins.args[0] == rec.loop_header:
                     ins.args[0] = peel_lbl
@@ -1880,7 +1918,10 @@ def strip_mine_loop(fn: Function, rec: VectorizationRecord) -> bool:
     # 5. Scalar Remainder Cleanup Body Block
     rem_body_instrs: List[Instr] = []
     for ins in body_blk.instrs:
-        if ins.op == "JUMP" and ins.args and ins.args[0] == rec.loop_header:
+        if ins.op == "JUMP" and ins.args and (ins.args[0] == rec.loop_header or ins.args[0] in loop_blocks):
+            continue
+        if ins.op in ("STORE", "CELL_SET") and ins.args and str(ins.args[0]) == rec.induction_var:
+            rem_body_instrs.append(Instr(ins.op, [rec.induction_var, vec_i], src_line=ins.src_line, src_col=ins.src_col))
             continue
         # Replace occurrences of induction variable with vec_i
         cloned_args = []
@@ -1904,7 +1945,7 @@ def strip_mine_loop(fn: Function, rec: VectorizationRecord) -> bool:
     for b in fn.blocks:
         if b.label == rec.loop_header:
             new_blocks.extend([peel_blk, simd_cond_blk, simd_body_blk, rem_cond_blk, rem_body_blk])
-        elif b.label == rec.body_label:
+        elif b.label in loop_blocks:
             continue
         else:
             new_blocks.append(b)
@@ -2010,6 +2051,7 @@ def optimize_cir(module: Module, dump_vectorization: bool = False) -> Module:
     dispatch_table_returns: Dict[str, CIRType] = {}
     dispatch_func_param_types: Dict[str, Dict[str, CIRType]] = {}
     dispatch_byte_tables: Set[str] = set()
+    dispatch_2tuple_fns: Set[str] = set()
     if entry_fn:
         tbl_assigns: Dict[str, List[Tuple[Any, str]]] = {}
         load_srcs: Dict[str, str] = {}
@@ -2071,6 +2113,7 @@ def optimize_cir(module: Module, dump_vectorization: bool = False) -> Module:
                 if has_2tuple_int and all_known_2tuples:
                     dispatch_table_returns[tbl] = TupleType((ANY_TYPE, INT_TYPE))
                     for _, val in assigns:
+                        dispatch_2tuple_fns.add(val)
                         fn_obj = func_map.get(val)
                         if fn_obj and len(fn_obj.params) >= 2:
                             dispatch_func_param_types.setdefault(val, {})[fn_obj.params[0]] = STR_TYPE
@@ -2239,7 +2282,9 @@ def optimize_cir(module: Module, dump_vectorization: bool = False) -> Module:
 
     # 2. Per-function CIR normalization and pattern fusion
     setattr(module, "dispatch_byte_tables", dispatch_byte_tables)
+    setattr(module, "dispatch_2tuple_fns", dispatch_2tuple_fns)
     for fn in module.functions:
+        setattr(fn, "_is_dispatch_2tuple", fn.name in dispatch_2tuple_fns)
         setattr(fn, "_module_types", module_types)
         setattr(fn, "_module_consts", module_consts)
         setattr(fn, "_fn_returns", fn_returns)
