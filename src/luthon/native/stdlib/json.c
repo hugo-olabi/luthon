@@ -443,19 +443,42 @@ typedef struct LuthonJsonWriteBuffer {
     char *data;
     size_t len;
     size_t cap;
+    char stack_buf[4096];
 } LuthonJsonWriteBuffer;
+
+static inline void json_write_free_buffer(LuthonJsonWriteBuffer *buf) {
+    if (buf && buf->data && buf->data != buf->stack_buf) {
+        free(buf->data);
+    }
+    if (buf) {
+        buf->data = NULL;
+        buf->len = 0;
+        buf->cap = 0;
+    }
+}
 
 static bool json_write_reserve(LuthonJsonWriteBuffer *buf, size_t extra) {
     if (extra > SIZE_MAX - buf->len - 1) return false;
     size_t needed = buf->len + extra + 1;
+    if (buf->data == NULL) {
+        buf->data = buf->stack_buf;
+        buf->cap = sizeof(buf->stack_buf);
+    }
     if (needed <= buf->cap) return true;
     size_t cap = buf->cap ? buf->cap : 256;
     while (cap < needed) {
         if (cap > SIZE_MAX / 2) { cap = needed; break; }
         cap *= 2;
     }
-    char *grown = (char *)realloc(buf->data, cap);
-    if (!grown) return false;
+    char *grown;
+    if (buf->data == buf->stack_buf) {
+        grown = (char *)malloc(cap);
+        if (!grown) return false;
+        if (buf->len > 0) memcpy(grown, buf->stack_buf, buf->len);
+    } else {
+        grown = (char *)realloc(buf->data, cap);
+        if (!grown) return false;
+    }
     buf->data = grown;
     buf->cap = cap;
     return true;
@@ -473,6 +496,19 @@ static bool json_write_char(LuthonJsonWriteBuffer *buf, char c) {
     return json_write_bytes(buf, &c, 1);
 }
 
+static const char g_digits_lut[200] = {
+    '0','0','0','1','0','2','0','3','0','4','0','5','0','6','0','7','0','8','0','9',
+    '1','0','1','1','1','2','1','3','1','4','1','5','1','6','1','7','1','8','1','9',
+    '2','0','2','1','2','2','2','3','2','4','2','5','2','6','2','7','2','8','2','9',
+    '3','0','3','1','3','2','3','3','3','4','3','5','3','6','3','7','3','8','3','9',
+    '4','0','4','1','4','2','4','3','4','4','4','5','4','6','4','7','4','8','4','9',
+    '5','0','5','1','5','2','5','3','5','4','5','5','5','6','5','7','5','8','5','9',
+    '6','0','6','1','6','2','6','3','6','4','6','5','6','6','6','7','6','8','6','9',
+    '7','0','7','1','7','2','7','3','7','4','7','5','7','6','7','7','7','8','7','9',
+    '8','0','8','1','8','2','8','3','8','4','8','5','8','6','8','7','8','8','8','9',
+    '9','0','9','1','9','2','9','3','9','4','9','5','9','6','9','7','9','8','9','9'
+};
+
 static inline int int64_to_str(char *buf, int64_t val) {
     char temp[24];
     int p = 0;
@@ -488,9 +524,20 @@ static inline int int64_to_str(char *buf, int64_t val) {
         buf[0] = '0';
         return 1;
     }
-    while (uval > 0) {
-        temp[p++] = (char)('0' + (uval % 10));
-        uval /= 10;
+    while (uval >= 100) {
+        uint64_t div = uval / 100;
+        unsigned int rem = (unsigned int)(uval - div * 100);
+        uval = div;
+        unsigned int idx = rem * 2;
+        temp[p++] = g_digits_lut[idx + 1];
+        temp[p++] = g_digits_lut[idx];
+    }
+    if (uval >= 10) {
+        unsigned int idx = (unsigned int)uval * 2;
+        temp[p++] = g_digits_lut[idx + 1];
+        temp[p++] = g_digits_lut[idx];
+    } else if (uval > 0) {
+        temp[p++] = (char)('0' + uval);
     }
     int len = 0;
     if (neg) buf[len++] = '-';
@@ -636,15 +683,16 @@ char *luthon_json_write(const void *val, size_t *out_len) {
     if (!val) return NULL;
     LuthonJsonWriteBuffer buf = {0};
     json_write_reserve(&buf, 4096);
-    if (!json_write_value(&buf, (const LuthonJsonVal *)val, 0)) {
-        free(buf.data);
-        return NULL;
-    }
-    if (!json_write_reserve(&buf, 0)) {
-        free(buf.data);
+    if (!json_write_value(&buf, (const LuthonJsonVal *)val, 0) || !json_write_reserve(&buf, 0)) {
+        json_write_free_buffer(&buf);
         return NULL;
     }
     if (out_len) *out_len = buf.len;
+    if (buf.data == buf.stack_buf) {
+        char *heap = (char *)malloc(buf.len + 1);
+        if (heap) memcpy(heap, buf.stack_buf, buf.len + 1);
+        return heap;
+    }
     return buf.data;
 }
 
@@ -858,7 +906,12 @@ static const char *parse_lua_object(lua_State *L, const char *p, const char *end
         }
         return p + 1;
     }
-    lua_createtable(L, 0, depth == 0 ? 32 : 8);
+    int initial_nrec = 8;
+    if (depth == 0) {
+        initial_nrec = count_json_elements(p, end, '}');
+        if (initial_nrec < 8) initial_nrec = 8;
+    }
+    lua_createtable(L, 0, initial_nrec);
     int obj_idx = lua_gettop(L);
 
     while (p < end) {
@@ -916,7 +969,12 @@ static const char *parse_lua_array(lua_State *L, const char *p, const char *end,
         }
         return p + 1;
     }
-    lua_createtable(L, depth == 0 ? 32 : 8, 1);
+    int initial_narr = 8;
+    if (depth == 0) {
+        initial_narr = count_json_elements(p, end, ']');
+        if (initial_narr < 8) initial_narr = 8;
+    }
+    lua_createtable(L, initial_narr, 1);
     int arr_idx = lua_gettop(L);
 
     int idx = 1;
@@ -1209,15 +1267,15 @@ int luthon_lua_json_encode(void *L_ptr) {
     LuthonJsonWriteBuffer buf = {0};
     json_write_reserve(&buf, 4096);
     if (!lua_json_write_value(L, 1, &buf, 0, dict_mt_idx, list_mt_idx, none_idx)) {
-        free(buf.data);
+        json_write_free_buffer(&buf);
         return 0;
     }
     if (!json_write_reserve(&buf, 0)) {
-        free(buf.data);
+        json_write_free_buffer(&buf);
         return 0;
     }
 
     lua_pushlstring(L, buf.data ? buf.data : "", buf.len);
-    free(buf.data);
+    json_write_free_buffer(&buf);
     return 1;
 }
