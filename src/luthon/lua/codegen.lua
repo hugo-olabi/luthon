@@ -380,6 +380,9 @@ local function _emit(ins)
       return ins.result .. " = setmetatable({" .. table.concat(args, ", ") .. "}, _tuple_mt)"
     end
     return ins.result .. " = setmetatable({}, _tuple_mt)"
+  elseif o == "MAKE_2TUPLE" then
+    local a, b = args[1], args[2]
+    return "_luthon_ret2[1] = " .. a .. "; _luthon_ret2[2] = " .. b .. "; " .. ins.result .. " = _luthon_ret2"
   elseif o == "MAKE_DICT" then
     local lines = {ins.result .. " = setmetatable({}, _dict_mt)"}
     for _, it in ipairs(args) do
@@ -458,11 +461,30 @@ local function _emit(ins)
     return args[1] .. "[" .. args[2] .. "] = " .. args[3]
   elseif o == "LIST_APPEND" then
     return args[1] .. "[#" .. args[1] .. "+1] = " .. args[2]
+  elseif o == "LIST_EXTEND" then
+    local obj, seq = args[1], args[2]
+    return "for _i = 1, #" .. seq .. " do " .. obj .. "[#" .. obj .. " + 1] = " .. seq .. "[_i] end"
   elseif o == "SUBSCR_FAST_KEY" then
     return ins.result .. " = " .. args[1] .. "[" .. args[2] .. "]"
   elseif o == "STR_FIND" then
+    if #args == 2 then
+      local s, sub = args[1], args[2]
+      return ins.result .. " = ((string.find(" .. s .. ", " .. sub .. ", 1, true) or 0) - 1)"
+    elseif #args == 3 then
+      local s, sub, f = args[1], args[2], args[3]
+      local init = "((" .. f .. " < 0 and (#" .. s .. " + " .. f .. " + 1) or (" .. f .. " + 1)))"
+      return ins.result .. " = ((string.find(" .. s .. ", " .. sub .. ", " .. init .. ", true) or 0) - 1)"
+    end
     return ins.result .. " = _luthon_fast_str_find(" .. table.concat(args, ", ") .. ")"
   elseif o == "STR_INDEX" then
+    if #args == 2 then
+      local s, sub = args[1], args[2]
+      return ins.result .. " = ((string.find(" .. s .. ", " .. sub .. ", 1, true) or error(\"ValueError: substring not found\", 0)) - 1)"
+    elseif #args == 3 then
+      local s, sub, f = args[1], args[2], args[3]
+      local init = "((" .. f .. " < 0 and (#" .. s .. " + " .. f .. " + 1) or (" .. f .. " + 1)))"
+      return ins.result .. " = ((string.find(" .. s .. ", " .. sub .. ", " .. init .. ", true) or error(\"ValueError: substring not found\", 0)) - 1)"
+    end
     return ins.result .. " = _luthon_fast_str_index(" .. table.concat(args, ", ") .. ")"
   elseif o == "SLICE_STR" then
     local s, l, u = args[1], args[2], args[3]
@@ -501,6 +523,10 @@ function M.generate(module, skip_prelude, sourcemap)
   local dispatch_byte_tables = module.dispatch_byte_tables or {}
   for _, tbl in ipairs(dispatch_byte_tables) do
     table.insert(out, "local _" .. tbl .. "_bytes = {}")
+  end
+  local dispatch_2tuple_fns = module.dispatch_2tuple_fns or {}
+  if #dispatch_2tuple_fns > 0 then
+    table.insert(out, "local _luthon_ret2 = {nil, nil}")
   end
 
   -- Collect function names for upvalue propagation

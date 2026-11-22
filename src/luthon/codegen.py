@@ -308,6 +308,9 @@ end"""
         if ins.args:
             return ins.result + " = setmetatable({" + ", ".join(str(a) for a in ins.args) + "}, _tuple_mt)"
         return ins.result + " = setmetatable({}, _tuple_mt)"
+    if o == "MAKE_2TUPLE":
+        a, b = ins.args[0], ins.args[1]
+        return f"_luthon_ret2[1] = {a}; _luthon_ret2[2] = {b}; {ins.result} = _luthon_ret2"
     if o == "MAKE_SET":
         return ins.result + " = {}"
     if o == "SET_ADD":
@@ -375,15 +378,32 @@ end"""
         return ins.result + " = list_repeat(" + ins.args[0] + ", " + ins.args[1] + ")"
     if o == "LIST_APPEND":
         return ins.args[0] + "[#" + ins.args[0] + "+1] = " + ins.args[1]
+    if o == "LIST_EXTEND":
+        obj, seq = ins.args[0], ins.args[1]
+        return f"for _i = 1, #{seq} do {obj}[#{obj} + 1] = {seq}[_i] end"
     if o == "STORE_SUBSCR_FAST_KEY":
         t, k, val = ins.args[0], ins.args[1], ins.args[2]
         return f"{t}[{k}] = ({val} == nil and _G._luthon_none or {val})"
     if o == "SUBSCR_FAST_KEY":
         return ins.result + " = " + ins.args[0] + "[" + ins.args[1] + "]"
     if o == "STR_FIND":
+        if len(ins.args) == 2:
+            s, sub = ins.args[0], ins.args[1]
+            return f"{ins.result} = ((string.find({s}, {sub}, 1, true) or 0) - 1)"
+        elif len(ins.args) == 3:
+            s, sub, f = ins.args[0], ins.args[1], ins.args[2]
+            init = f"(({f} < 0 and (#{s} + {f} + 1) or ({f} + 1)))"
+            return f"{ins.result} = ((string.find({s}, {sub}, {init}, true) or 0) - 1)"
         args = ", ".join(str(a) for a in ins.args)
         return f"{ins.result} = _luthon_fast_str_find({args})"
     if o == "STR_INDEX":
+        if len(ins.args) == 2:
+            s, sub = ins.args[0], ins.args[1]
+            return f"{ins.result} = ((string.find({s}, {sub}, 1, true) or error(\"ValueError: substring not found\", 0)) - 1)"
+        elif len(ins.args) == 3:
+            s, sub, f = ins.args[0], ins.args[1], ins.args[2]
+            init = f"(({f} < 0 and (#{s} + {f} + 1) or ({f} + 1)))"
+            return f"{ins.result} = ((string.find({s}, {sub}, {init}, true) or error(\"ValueError: substring not found\", 0)) - 1)"
         args = ", ".join(str(a) for a in ins.args)
         return f"{ins.result} = _luthon_fast_str_index({args})"
     if o == "SLICE_STR":
@@ -537,7 +557,7 @@ def _get_ins_reads(ins):
             reads.append(sep)
         if isinstance(seq, str):
             reads.append(seq)
-    elif op == "LIST_APPEND":
+    elif op in ("LIST_APPEND", "LIST_EXTEND"):
         for a in ins.args:
             if isinstance(a, str):
                 reads.append(a)
@@ -545,7 +565,7 @@ def _get_ins_reads(ins):
         for a in ins.args:
             if isinstance(a, str):
                 reads.append(a)
-    elif op in ("MAKE_LIST", "MAKE_TUPLE", "MAKE_SET", "MAKE_DICT"):
+    elif op in ("MAKE_LIST", "MAKE_TUPLE", "MAKE_2TUPLE", "MAKE_SET", "MAKE_DICT"):
         for a in ins.args:
             if isinstance(a, str):
                 reads.append(a)
@@ -671,6 +691,9 @@ def generate(module, sourcemap=None):
     ]
     for tbl in sorted(dispatch_byte_tables):
         out.append(f"local _{tbl}_bytes = {{}}")
+    dispatch_2tuple_fns = getattr(module, "dispatch_2tuple_fns", set()) or set()
+    if dispatch_2tuple_fns:
+        out.append("local _luthon_ret2 = {nil, nil}")
     fn_map = {fn.name: fn for fn in module.functions}
     _fnames = {f.name for f in module.functions}
     # hoist class tables for dotted method names and MAKE_CLASS statements
