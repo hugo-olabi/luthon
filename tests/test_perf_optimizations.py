@@ -918,3 +918,80 @@ print(f"RES:{join_items(['a', 'b', 'c'])}")
     assert "table.concat" in body
     assert "_luthon_fast_join" not in body
 
+
+def test_for_range_induction_lowering():
+    code = """
+def compute_sum(n: int):
+    total = 0
+    for i in range(n):
+        if i % 2 == 1:
+            total += i
+    return total
+
+print(f"SUM:{compute_sum(10)}")
+"""
+    out = _run_lua(code)
+    assert "SUM:25" in out
+
+    lua = transpile_ir(code, optimize=True)
+    body = lua.split("function compute_sum")[1].split("end")[0]
+    assert "iter(" not in body
+    assert "range(" not in body
+    assert "<" in body
+
+
+def test_seq_literal_loop_lowering():
+    code = """
+def loop_seq():
+    items = []
+    for x in [1, 2, 3]:
+        items.append(x * 2)
+    return items
+
+res = loop_seq()
+print(f"RES:{res[0]},{res[1]},{res[2]}")
+"""
+    out = _run_lua(code)
+    assert "RES:2,4,6" in out
+
+    lua = transpile_ir(code, optimize=True)
+    body = lua.split("function loop_seq")[1].split("end")[0]
+    assert "iter(" not in body
+
+
+def test_str_index_and_find_assembly_inlining():
+    code = """
+def search_text(s: str, delim: str):
+    idx = s.index(delim, 2)
+    pos = s.find("xyz")
+    return idx + pos
+
+print(f"RES:{search_text('ab:cd:ef', ':')}")
+"""
+    out = _run_lua(code)
+    assert "RES:1" in out  # idx = 2, pos = -1 -> 1
+
+    lua = transpile_ir(code, optimize=True)
+    body = lua.split("function search_text")[1].split("end")[0]
+    assert "string.find(" in body
+    assert "_luthon_fast_str_index" not in body
+    assert "_luthon_fast_str_find" not in body
+
+
+def test_list_extend_inlining():
+    code = """
+def merge_lists(dst: list, src: list):
+    dst.extend(src)
+    return dst
+
+res = merge_lists([1], [2, 3])
+print(f"MERGE:{res[0]},{res[1]},{res[2]}")
+"""
+    out = _run_lua(code)
+    assert "MERGE:1,2,3" in out
+
+    lua = transpile_ir(code, optimize=True)
+    body = lua.split("function merge_lists")[1].split("end")[0]
+    assert "for _i = 1, #" in body
+    assert "_seq_extend" not in body
+
