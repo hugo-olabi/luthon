@@ -41,8 +41,14 @@ static void *arena_alloc(LuthonJsonContext *ctx, size_t size) {
 #define LUTHON_JSON_MAX_DEPTH 512
 
 static inline const char *skip_ws(const char *p, const char *end) {
-    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) {
-        p++;
+    while (p < end) {
+        unsigned char c = (unsigned char)*p;
+        if (c > ' ') return p;
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            p++;
+        } else {
+            return p;
+        }
     }
     return p;
 }
