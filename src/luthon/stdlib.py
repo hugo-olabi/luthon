@@ -2520,7 +2520,9 @@ function _luthon_sorted_dict_keys(d)
   local keys = {}
   for k in pairs(d) do keys[#keys + 1] = k end
   local n = #keys
-  if n == 2 then
+  if n <= 1 then
+    return keys
+  elseif n == 2 then
     local a, b = keys[1], keys[2]
     if type(a) == type(b) then
       if a > b then keys[1], keys[2] = b, a end
@@ -2541,8 +2543,24 @@ function _luthon_sorted_dict_keys(d)
       _sort_keys_fallback(keys)
     end
     return keys
-  elseif n <= 1 then
-    return keys
+  elseif n <= 16 then
+    local all_same = true
+    local t0 = type(keys[1])
+    for i = 2, n do
+      if type(keys[i]) ~= t0 then all_same = false; break end
+    end
+    if all_same then
+      for i = 2, n do
+        local val = keys[i]
+        local j = i - 1
+        while j >= 1 and keys[j] > val do
+          keys[j + 1] = keys[j]
+          j = j - 1
+        end
+        keys[j + 1] = val
+      end
+      return keys
+    end
   end
   _sort_keys_fallback(keys)
   return keys
