@@ -12,6 +12,24 @@ from .cache import CompilationCache
 from .semantic import analyze
 
 
+def cache_key(
+    input_path: Path | str,
+    use_ir: bool = True,
+    optimize: bool = False,
+    sourcemap: bool = False,
+    pure: bool = False,
+) -> str:
+    """Build a cache key that captures every flag affecting the emitted artifact."""
+    key = f"{input_path}:{'ir' if use_ir else 'ast'}"
+    if optimize:
+        key += ":opt"
+    if sourcemap:
+        key += ":map"
+    if pure:
+        key += ":pure"
+    return key
+
+
 def compile_file(
     input_path: Path,
     use_ir: bool = True,
@@ -25,12 +43,12 @@ def compile_file(
 ) -> tuple[str, Path | None]:
     """Compiles a Python file to Lua using cache and specified pipeline."""
     src = input_path.read_text()
-    cache_key_extra = ":pure" if pure else ""
+    key = cache_key(input_path, use_ir=use_ir, optimize=optimize, sourcemap=sourcemap, pure=pure)
     cache = None if (no_cache or dump_vectorization) else CompilationCache(cache_dir)
     deps = {}
     lua = None
     if cache is not None:
-        lua = cache.lookup(str(input_path) + cache_key_extra, deps)
+        lua = cache.lookup(key, deps)
         if lua is not None:
             if output_path:
                 output_path.write_text(lua)
@@ -56,7 +74,7 @@ def compile_file(
         lua = "_G.__LUTHON_PURE__ = true\n" + lua
 
     if cache is not None:
-        cache.store(str(input_path) + cache_key_extra, lua, deps)
+        cache.store(key, lua, deps)
 
     if output_path:
         output_path.write_text(lua)
@@ -82,8 +100,9 @@ def run_file(
     # Fast path: direct execution of valid cached Lua artifact
     if direct_jit and not no_cache:
         cache = CompilationCache(cache_dir)
-        cache_key_extra = ":pure" if pure else ""
-        cached_lua = cache.get_cached_output_path(str(input_path) + cache_key_extra)
+        cached_lua = cache.get_cached_output_path(
+            cache_key(input_path, use_ir=use_ir, optimize=optimize, pure=pure)
+        )
         if cached_lua is not None:
             cmd = ["luajit"]
             if profile:

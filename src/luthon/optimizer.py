@@ -53,6 +53,47 @@ def _is_tmp(s: Any) -> bool:
 # Operations with no side effects whose results can be dropped if unused
 _PURE_OPS = {"CONST", "LOAD", "BINOP", "BINOP_DIRECT", "UNOP", "CMP", "CMP_DIRECT", "BYTE_CMP", "BYTE_SUBSCR", "IS_INSTANCE", "STR_JOIN", "GET_ATTR", "SLICE_STR", "STR_FIND", "SUBSCR_FAST_KEY", "SUBSCR_FAST_INDEX", "SUBSCR_FAST_VAR_INDEX", "PATH_EXISTS", "PATH_ISDIR", "PATH_BASENAME", "PATH_DIRNAME", "PATH_GETSIZE", "PATH_JOIN"}
 
+# Reads that observe heap state (object attributes, container elements, mutable
+# buffers). Their value may change between iterations if the loop mutates heap
+# state, so they can only be hoisted out of a loop without such effects.
+_LOOP_HEAP_READ_OPS = {
+    "GET_ATTR", "SUBSCR", "SUBSCR_DIRECT", "SUBSCR_FAST_INDEX",
+    "SUBSCR_FAST_VAR_INDEX", "SUBSCR_FAST_KEY", "BYTE_SUBSCR",
+    "SLICE_STR", "STR_FIND", "STR_JOIN",
+}
+
+# Instructions that may run user code (which can mutate any reachable object or
+# rebind a module global) or that rebind globals themselves.
+_LOOP_CALL_OPS = {"CALL", "CALL_METHOD", "CALL_KW", "CALL_STAR", "YIELD", "AWAIT", "IMPORT", "IMPORT_FROM"}
+
+# Instructions that neither mutate heap state nor invoke user code. Anything not
+# listed here (container stores, attribute stores, allocations, iterators, try/
+# with bookkeeping, unknown ops) is treated as a possible heap effect, which is
+# conservative: it only prevents hoisting, never enables an unsound one.
+_LOOP_EFFECT_FREE_OPS = {
+    "CONST", "LOAD", "STORE", "MOVE", "CELL_GET", "CELL_SET", "MAKE_CELL",
+    "DEFAULT_ARG", "BINOP", "BINOP_DIRECT", "UNOP", "CMP", "CMP_DIRECT",
+    "BYTE_CMP", "IS_INSTANCE", "JUMP", "BRANCH", "BRANCH_FALSE",
+    "BRANCH_NONE", "BRANCH_TRUE", "RETURN", "TRY_RETURN", "TRY_BREAK",
+    "TRY_CONTINUE", "NOP",
+    "PATH_EXISTS", "PATH_ISDIR", "PATH_BASENAME", "PATH_DIRNAME",
+    "PATH_GETSIZE", "PATH_JOIN",
+} | _LOOP_HEAP_READ_OPS
+
+# Dynamic operators that lower to code which can invoke user methods: `+` goes
+# through _luthon_add (dispatches __add__), `@` becomes obj:matmul(...), `..` can
+# trigger Lua's __concat, and generic CMP goes through _luthon_cmp (dispatches
+# __eq__/__lt__/...). Raw numeric operators and CMP_DIRECT cannot call back into
+# user code, so they stay hoistable and effect-free.
+_DISPATCHING_BINOP_OPS = {"add", "+", "concat", "matmul", "@"}
+
+
+def _runs_user_code(ins: Instr) -> bool:
+    """Whether evaluating this instruction may execute a user dunder method."""
+    if ins.op in ("BINOP", "BINOP_DIRECT"):
+        return str(ins.args[0]).lower() in _DISPATCHING_BINOP_OPS if ins.args else True
+    return ins.op == "CMP"
+
 
 def constant_fold_function(fn: Function) -> bool:
     """Fold constant arithmetic and unary operations within blocks."""
@@ -266,7 +307,9 @@ def eliminate_dead_code_function(fn: Function) -> bool:
         surviving: List[Instr] = []
         for ins in block.instrs:
             if ins.op in _PURE_OPS and ins.result and _is_tmp(ins.result):
-                if ins.result not in used_vars:
+                # An unused result is only droppable if evaluating the
+                # instruction cannot run user code (`a + b` may call __add__).
+                if ins.result not in used_vars and not _runs_user_code(ins):
                     changed = True
                     continue  # drop dead instruction
             surviving.append(ins)
@@ -618,6 +661,23 @@ def loop_invariant_code_motion_function(fn: Function) -> bool:
                 if ins.op in ("STORE", "CELL_SET") and ins.args:
                     loop_defs.add(str(ins.args[0]))
 
+        # 2b. Detect loop effects that make hoisting heap reads unsound. A loop
+        # that stores into a container/attribute, allocates through a mutating
+        # helper, or calls user code can change any value reachable from the
+        # operands we would otherwise consider invariant.
+        loop_may_write_heap = False
+        loop_has_call = False
+        for b_lbl in loop_blocks:
+            b = block_map.get(b_lbl)
+            if not b:
+                continue
+            for ins in b.instrs:
+                if ins.op in _LOOP_CALL_OPS or _runs_user_code(ins):
+                    loop_has_call = True
+                if ins.op not in _LOOP_EFFECT_FREE_OPS:
+                    loop_may_write_heap = True
+        loop_may_write_heap = loop_may_write_heap or loop_has_call
+
         # 3. Iteratively hoist invariant instructions
         hoist_ops = {"CONST", "LOAD", "BINOP", "BINOP_DIRECT", "UNOP", "CMP", "CMP_DIRECT", "BYTE_CMP", "BYTE_SUBSCR", "IS_INSTANCE", "STR_JOIN", "GET_ATTR", "SUBSCR_DIRECT", "SUBSCR_FAST_INDEX", "SUBSCR_FAST_VAR_INDEX", "SUBSCR_FAST_KEY", "SLICE_STR", "STR_FIND", "PATH_EXISTS", "PATH_ISDIR", "PATH_BASENAME", "PATH_DIRNAME", "PATH_GETSIZE", "PATH_JOIN"}
         hoisted_any = True
@@ -629,7 +689,7 @@ def loop_invariant_code_motion_function(fn: Function) -> bool:
                     continue
                 retained: List[Instr] = []
                 for ins in b.instrs:
-                    if ins.op in hoist_ops and ins.result and _is_tmp(ins.result):
+                    if ins.op in hoist_ops and ins.result and _is_tmp(ins.result) and not _runs_user_code(ins):
                         # Check whether all input operands are loop-invariant (not in loop_defs)
                         is_invariant = True
                         if ins.op == "LOAD" and ins.args:
@@ -654,6 +714,15 @@ def loop_invariant_code_motion_function(fn: Function) -> bool:
                                 if isinstance(arg, str) and arg in loop_defs:
                                     is_invariant = False
                                     break
+
+                        # A heap read is only invariant if the loop cannot write
+                        # heap state (STORE_SUBSCR/SET_ATTR/method calls/...).
+                        if is_invariant and ins.op in _LOOP_HEAP_READ_OPS and loop_may_write_heap:
+                            is_invariant = False
+                        # A name load can be rebound by any call in the loop even
+                        # when the loop does not syntactically assign it.
+                        if is_invariant and ins.op == "LOAD" and loop_has_call:
+                            is_invariant = False
 
                         if is_invariant:
                             # Hoist to pre-header before its final jump
