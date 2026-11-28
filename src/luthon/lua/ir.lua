@@ -1577,7 +1577,10 @@ function IRLowerer:_lower_expr_impl(node)
         elseif op == "Div" and rv ~= 0 then res = lv / rv
         elseif op == "Pow" then res = lv ^ rv
         elseif op == "FloorDiv" and rv ~= 0 then res = math.floor(lv / rv)
-        elseif op == "Mod" and rv ~= 0 then res = lv % rv
+        elseif op == "Mod" and rv ~= 0 then
+          -- Python's % is floored (sign follows the divisor); Lua's % is
+          -- truncated (sign follows the dividend).
+          res = lv - rv * math.floor(lv / rv)
         end
         if res ~= nil then
           return self:lower_expr({_type = "Constant", value = res})

@@ -39,6 +39,23 @@ local function _lua_op(op)
   return _OP_MAP[op:lower()] or op
 end
 
+-- Emit a Lua numeric literal that round-trips to the exact same double.
+-- tostring() uses "%.14g", which truncates values needing more digits
+-- (1/3 -> 0.33333333333333), so use a shortest round-tripping decimal.
+local function _lua_num_literal(v)
+  if v ~= v then return "(0/0)" end
+  if v == math.huge then return "(1/0)" end
+  if v == -math.huge then return "(-1/0)" end
+  if v == math.floor(v) and math.abs(v) < 1e16 then
+    return string.format("%.0f", v)
+  end
+  for p = 15, 17 do
+    local s = string.format("%." .. p .. "g", v)
+    if tonumber(s) == v then return s end
+  end
+  return string.format("%.17g", v)
+end
+
 local function _escape_for_quotes(s, q)
   return (s:gsub("(\\*)(" .. q .. ")", function(slashes, quote)
     if #slashes % 2 == 0 then
@@ -87,6 +104,9 @@ local function _emit(ins)
       end
       local escaped = v:gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("\n", "\\n"):gsub("\r", "\\r"):gsub("\t", "\\t")
       return ins.result .. " = \"" .. escaped .. "\""
+    end
+    if type(v) == "number" then
+      return ins.result .. " = " .. _lua_num_literal(v)
     end
     return ins.result .. " = " .. tostring(v)
   elseif o == "LOAD" then
@@ -220,6 +240,7 @@ local function _emit(ins)
       elseif v == false then rep = "false"
       elseif v == nil then rep = "nil"
       elseif type(v) == "string" then rep = string.format("%q", v)
+      elseif type(v) == "number" then rep = _lua_num_literal(v)
       else rep = tostring(v) end
       table.insert(eqs, "(" .. lhs .. " == " .. rep .. ")")
     end
