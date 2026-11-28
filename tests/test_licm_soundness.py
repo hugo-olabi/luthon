@@ -2,7 +2,9 @@
 
 Loop-Invariant Code Motion must not hoist attribute/subscript reads out of a loop
 that writes heap state (container stores, attribute stores, method calls), because
-the read can observe a different value on every iteration.
+the read can observe a different value on every iteration. Reads of immutable
+strings are the exception: container writes cannot change them, so they still
+move to the preheader.
 """
 
 import ast
@@ -12,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from luthon.cir import optimize_cir
 from luthon.ir import IRLowerer
 from luthon.optimizer import loop_invariant_code_motion_function
 from luthon.semantic import SemanticAnalyzer
@@ -36,6 +39,19 @@ def _hoisted_ops(source: str) -> tuple[int, set[str]]:
     tree = ast.parse(source)
     SemanticAnalyzer().analyze(tree)
     module = IRLowerer().lower(tree)
+    return _licm_hoisted_ops(module)
+
+
+def _specialized_hoisted_ops(source: str) -> tuple[int, set[str]]:
+    """Like _hoisted_ops, but after CIR specialization (string/subscript ops)."""
+    tree = ast.parse(source)
+    scope = SemanticAnalyzer().analyze(tree)
+    module = IRLowerer().lower_module(tree, scope)
+    optimize_cir(module)
+    return _licm_hoisted_ops(module)
+
+
+def _licm_hoisted_ops(module) -> tuple[int, set[str]]:
     ops: set[str] = set()
     preheaders = 0
     for fn in module.functions:
@@ -160,18 +176,78 @@ def test_licm_does_not_hoist_attr_read_from_mutating_loop():
 
 
 # Every opcode that reads mutable heap state; none may be hoisted out of a loop
-# that stores into a container or attribute.
-HEAP_READ_OPS = {
+# that stores into a container or attribute. Immutable string reads
+# (SLICE_STR/STR_FIND/BYTE_SUBSCR) are deliberately absent.
+MUTABLE_HEAP_READ_OPS = {
     "GET_ATTR", "SUBSCR", "SUBSCR_DIRECT", "SUBSCR_FAST_INDEX",
-    "SUBSCR_FAST_VAR_INDEX", "SUBSCR_FAST_KEY", "BYTE_SUBSCR",
-    "SLICE_STR", "STR_FIND", "STR_JOIN",
+    "SUBSCR_FAST_VAR_INDEX", "SUBSCR_FAST_KEY", "STR_JOIN",
 }
 
 
 def test_licm_does_not_hoist_subscript_read_from_mutating_loop():
     preheaders, hoisted = _hoisted_ops(CASES["list_element_write"])
     assert preheaders
-    assert not (hoisted & HEAP_READ_OPS)
+    assert not (hoisted & MUTABLE_HEAP_READ_OPS)
+
+
+STRING_READ_CASES = {
+    "string_slice": """
+def run():
+    s = "abcdef"
+    data = [0, 0, 0]
+    for i in range(3):
+        data[0] = i
+        keep = s[1:3]
+    return keep
+
+print(run())
+""",
+    "string_find": """
+def run():
+    s = "abcdef"
+    data = [0, 0, 0]
+    for i in range(3):
+        data[0] = i
+        keep = s.find("cd")
+    return keep
+
+print(run())
+""",
+}
+
+
+@pytest.mark.parametrize("name", sorted(STRING_READ_CASES))
+def test_licm_hoists_string_read_from_container_writing_loop(name):
+    source = STRING_READ_CASES[name]
+    preheaders, hoisted = _specialized_hoisted_ops(source)
+    assert preheaders
+    # Python strings are immutable, so a container store cannot invalidate them.
+    assert hoisted & {"SLICE_STR", "STR_FIND"}
+    assert _run(source, optimize=True) == _run(source, optimize=False)
+    res = subprocess.run(["python3", "-c", source], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    assert _run(source, optimize=True) == res.stdout.split()
+
+
+def test_licm_does_not_hoist_global_string_read_past_calls():
+    # Module-level names are globals: a call in the loop can rebind `s`, so the
+    # string read must stay in the body even though it cannot be mutated.
+    source = """
+s = "abcdef"
+data = [0, 0, 0]
+
+def touch(x):
+    return x
+
+for i in range(3):
+    data[0] = i
+    keep = s[1:3]
+    touch(keep)
+print(keep)
+"""
+    preheaders, hoisted = _specialized_hoisted_ops(source)
+    assert preheaders
+    assert "SLICE_STR" not in hoisted
 
 
 def test_licm_does_not_hoist_dispatching_binop():

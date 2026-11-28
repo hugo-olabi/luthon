@@ -50,17 +50,45 @@ def _is_tmp(s: Any) -> bool:
         return s[2:].isdigit()
     return False
 
-# Operations with no side effects whose results can be dropped if unused
-_PURE_OPS = {"CONST", "LOAD", "BINOP", "BINOP_DIRECT", "UNOP", "CMP", "CMP_DIRECT", "BYTE_CMP", "BYTE_SUBSCR", "IS_INSTANCE", "STR_JOIN", "GET_ATTR", "SLICE_STR", "STR_FIND", "SUBSCR_FAST_KEY", "SUBSCR_FAST_INDEX", "SUBSCR_FAST_VAR_INDEX", "PATH_EXISTS", "PATH_ISDIR", "PATH_BASENAME", "PATH_DIRNAME", "PATH_GETSIZE", "PATH_JOIN"}
+# ---------------------------------------------------------------------------
+# Opcode classification shared by the DCE and LICM passes. Each category is
+# listed once and the pass-specific sets are derived from it, so a newly
+# specialized opcode is classified in one place instead of needing an edit in
+# every pass that happens to enumerate the old sets.
+# ---------------------------------------------------------------------------
 
-# Reads that observe heap state (object attributes, container elements, mutable
-# buffers). Their value may change between iterations if the loop mutates heap
-# state, so they can only be hoisted out of a loop without such effects.
-_LOOP_HEAP_READ_OPS = {
-    "GET_ATTR", "SUBSCR", "SUBSCR_DIRECT", "SUBSCR_FAST_INDEX",
-    "SUBSCR_FAST_VAR_INDEX", "SUBSCR_FAST_KEY", "BYTE_SUBSCR",
-    "SLICE_STR", "STR_FIND", "STR_JOIN",
+# Value-producing instructions that read no heap state at all.
+_LOOP_SCALAR_VALUE_OPS = {
+    "CONST", "LOAD", "BINOP", "BINOP_DIRECT", "UNOP", "CMP", "CMP_DIRECT",
+    "BYTE_CMP", "IS_INSTANCE",
+    "PATH_EXISTS", "PATH_ISDIR", "PATH_BASENAME", "PATH_DIRNAME",
+    "PATH_GETSIZE", "PATH_JOIN",
 }
+
+# Heap reads of immutable data. Python strings cannot be mutated in place, so
+# container and attribute writes cannot change these; only rebinding the name
+# that holds the string can, which the loop call check covers.
+_LOOP_IMMUTABLE_READ_OPS = {"SLICE_STR", "STR_FIND", "STR_INDEX", "BYTE_SUBSCR"}
+
+# Heap reads that observe mutable state (object attributes, container elements,
+# sequence contents). Their value may change between iterations if the loop
+# writes heap state, so they can only be hoisted out of a loop without effects.
+_LOOP_MUTABLE_READ_OPS = {
+    "GET_ATTR", "SUBSCR", "SUBSCR_DIRECT", "SUBSCR_FAST_INDEX",
+    "SUBSCR_FAST_VAR_INDEX", "SUBSCR_FAST_KEY", "STR_JOIN",
+}
+
+_LOOP_HEAP_READ_OPS = _LOOP_IMMUTABLE_READ_OPS | _LOOP_MUTABLE_READ_OPS
+
+# Reads that must not be hoisted even when their operands are invariant: the
+# generic subscript lowers to a dispatching __getitem__ helper, and str.index
+# raises when the substring is absent (a loop that never runs must not raise).
+_LOOP_UNHOISTABLE_READ_OPS = {"SUBSCR", "STR_INDEX"}
+
+# Everything LICM may hoist once the effect and operand checks allow it.
+_LOOP_HOISTABLE_OPS = (
+    _LOOP_SCALAR_VALUE_OPS | _LOOP_HEAP_READ_OPS
+) - _LOOP_UNHOISTABLE_READ_OPS
 
 # Instructions that may run user code (which can mutate any reachable object or
 # rebind a module global) or that rebind globals themselves.
@@ -71,14 +99,15 @@ _LOOP_CALL_OPS = {"CALL", "CALL_METHOD", "CALL_KW", "CALL_STAR", "YIELD", "AWAIT
 # with bookkeeping, unknown ops) is treated as a possible heap effect, which is
 # conservative: it only prevents hoisting, never enables an unsound one.
 _LOOP_EFFECT_FREE_OPS = {
-    "CONST", "LOAD", "STORE", "MOVE", "CELL_GET", "CELL_SET", "MAKE_CELL",
-    "DEFAULT_ARG", "BINOP", "BINOP_DIRECT", "UNOP", "CMP", "CMP_DIRECT",
-    "BYTE_CMP", "IS_INSTANCE", "JUMP", "BRANCH", "BRANCH_FALSE",
-    "BRANCH_NONE", "BRANCH_TRUE", "RETURN", "TRY_RETURN", "TRY_BREAK",
-    "TRY_CONTINUE", "NOP",
-    "PATH_EXISTS", "PATH_ISDIR", "PATH_BASENAME", "PATH_DIRNAME",
-    "PATH_GETSIZE", "PATH_JOIN",
-} | _LOOP_HEAP_READ_OPS
+    "STORE", "MOVE", "CELL_GET", "CELL_SET", "MAKE_CELL", "DEFAULT_ARG",
+    "JUMP", "BRANCH", "BRANCH_FALSE", "BRANCH_NONE", "BRANCH_TRUE",
+    "RETURN", "TRY_RETURN", "TRY_BREAK", "TRY_CONTINUE", "NOP",
+} | _LOOP_SCALAR_VALUE_OPS | _LOOP_HEAP_READ_OPS
+
+# Operations with no side effects whose results can be dropped if unused.
+# SUBSCR_DIRECT stays out because dropping the read can still skip a table
+# metatable's __index; STR_INDEX stays out because it can raise.
+_PURE_OPS = _LOOP_HOISTABLE_OPS - {"SUBSCR_DIRECT"}
 
 # Dynamic operators that lower to code which can invoke user methods: `+` goes
 # through _luthon_add (dispatches __add__), `@` becomes obj:matmul(...), `..` can
@@ -93,6 +122,24 @@ def _runs_user_code(ins: Instr) -> bool:
     if ins.op in ("BINOP", "BINOP_DIRECT"):
         return str(ins.args[0]).lower() in _DISPATCHING_BINOP_OPS if ins.args else True
     return ins.op == "CMP"
+
+
+# Argument layouts where the leading argument is an operator name or table
+# label rather than a variable operand.
+_META_FIRST_ARG_OPS = {
+    "BINOP", "BINOP_DIRECT", "CMP", "CMP_DIRECT", "BYTE_CMP", "BYTE_SUBSCR",
+}
+
+
+def _loop_operands(ins: Instr) -> List[Any]:
+    """Arguments of an instruction that are variable operands, not literals."""
+    if ins.op in ("CONST", "LOAD"):
+        return []
+    if ins.op in _META_FIRST_ARG_OPS:
+        return list(ins.args[1:])
+    if ins.op == "IS_INSTANCE":
+        return list(ins.args[:1])
+    return list(ins.args)
 
 
 def constant_fold_function(fn: Function) -> bool:
@@ -661,7 +708,17 @@ def loop_invariant_code_motion_function(fn: Function) -> bool:
                 if ins.op in ("STORE", "CELL_SET") and ins.args:
                     loop_defs.add(str(ins.args[0]))
 
-        # 2b. Detect loop effects that make hoisting heap reads unsound. A loop
+        # 2b. Names a call inside the loop cannot rebind: true function locals.
+        # Module-level names are globals, and `global`/closure-captured names are
+        # reachable from called code, so those stay guarded below.
+        if getattr(fn, "is_entry_point", False):
+            call_local_names: Set[str] = set()
+        else:
+            call_local_names = set(fn.params or []) | set(getattr(fn, "locals", []) or [])
+            call_local_names -= set(getattr(fn, "nonlocals", []) or [])
+            call_local_names -= set(getattr(fn, "cellvars", []) or [])
+
+        # 2c. Detect loop effects that make hoisting heap reads unsound. A loop
         # that stores into a container/attribute, allocates through a mutating
         # helper, or calls user code can change any value reachable from the
         # operands we would otherwise consider invariant.
@@ -679,7 +736,6 @@ def loop_invariant_code_motion_function(fn: Function) -> bool:
         loop_may_write_heap = loop_may_write_heap or loop_has_call
 
         # 3. Iteratively hoist invariant instructions
-        hoist_ops = {"CONST", "LOAD", "BINOP", "BINOP_DIRECT", "UNOP", "CMP", "CMP_DIRECT", "BYTE_CMP", "BYTE_SUBSCR", "IS_INSTANCE", "STR_JOIN", "GET_ATTR", "SUBSCR_DIRECT", "SUBSCR_FAST_INDEX", "SUBSCR_FAST_VAR_INDEX", "SUBSCR_FAST_KEY", "SLICE_STR", "STR_FIND", "PATH_EXISTS", "PATH_ISDIR", "PATH_BASENAME", "PATH_DIRNAME", "PATH_GETSIZE", "PATH_JOIN"}
         hoisted_any = True
         while hoisted_any:
             hoisted_any = False
@@ -689,40 +745,36 @@ def loop_invariant_code_motion_function(fn: Function) -> bool:
                     continue
                 retained: List[Instr] = []
                 for ins in b.instrs:
-                    if ins.op in hoist_ops and ins.result and _is_tmp(ins.result) and not _runs_user_code(ins):
+                    if ins.op in _LOOP_HOISTABLE_OPS and ins.result and _is_tmp(ins.result) and not _runs_user_code(ins):
                         # Check whether all input operands are loop-invariant (not in loop_defs)
                         is_invariant = True
                         if ins.op == "LOAD" and ins.args:
                             # Loaded variable must not be written in the loop
                             if str(ins.args[0]) in loop_defs:
                                 is_invariant = False
-                        elif ins.op in ("BINOP", "BINOP_DIRECT", "CMP", "CMP_DIRECT", "BYTE_CMP") and len(ins.args) >= 3:
-                            for arg in ins.args[1:]:
-                                if isinstance(arg, str) and arg in loop_defs:
-                                    is_invariant = False
-                                    break
-                        elif ins.op == "BYTE_SUBSCR" and len(ins.args) >= 3:
-                            for arg in ins.args[1:]:
-                                if isinstance(arg, str) and arg in loop_defs:
-                                    is_invariant = False
-                                    break
-                        elif ins.op == "IS_INSTANCE" and len(ins.args) >= 1:
-                            if isinstance(ins.args[0], str) and ins.args[0] in loop_defs:
-                                is_invariant = False
-                        elif ins.op in ("STR_JOIN", "UNOP", "GET_ATTR", "SUBSCR_DIRECT", "SUBSCR_FAST_INDEX", "SUBSCR_FAST_VAR_INDEX", "SUBSCR_FAST_KEY", "SLICE_STR", "STR_FIND", "PATH_EXISTS", "PATH_ISDIR", "PATH_BASENAME", "PATH_DIRNAME", "PATH_GETSIZE", "PATH_JOIN") and ins.args:
-                            for arg in ins.args:
+                        else:
+                            for arg in _loop_operands(ins):
                                 if isinstance(arg, str) and arg in loop_defs:
                                     is_invariant = False
                                     break
 
-                        # A heap read is only invariant if the loop cannot write
-                        # heap state (STORE_SUBSCR/SET_ATTR/method calls/...).
-                        if is_invariant and ins.op in _LOOP_HEAP_READ_OPS and loop_may_write_heap:
+                        # A mutable heap read is only invariant if the loop cannot
+                        # write heap state (STORE_SUBSCR/SET_ATTR/method calls/...).
+                        if is_invariant and ins.op in _LOOP_MUTABLE_READ_OPS and loop_may_write_heap:
                             is_invariant = False
+                        # Immutable data cannot change under a container write, but
+                        # a call can still rebind the name that feeds the read when
+                        # an operand is a non-temporary (global) name.
+                        if is_invariant and ins.op in _LOOP_IMMUTABLE_READ_OPS and loop_has_call:
+                            if any(isinstance(a, str) and not _is_tmp(a) for a in _loop_operands(ins)):
+                                is_invariant = False
                         # A name load can be rebound by any call in the loop even
-                        # when the loop does not syntactically assign it.
+                        # when the loop does not syntactically assign it, unless the
+                        # name is a function local that no call can rebind.
                         if is_invariant and ins.op == "LOAD" and loop_has_call:
-                            is_invariant = False
+                            name = str(ins.args[0]) if ins.args else ""
+                            if name not in call_local_names:
+                                is_invariant = False
 
                         if is_invariant:
                             # Hoist to pre-header before its final jump
