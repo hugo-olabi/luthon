@@ -1421,7 +1421,7 @@ local _set_methods = {
     return true
   end,
 }
-local _set_mt = {__index = _set_methods}
+local _set_mt = {__set__ = true, __index = _set_methods}
 
 function set(t)
   local s = setmetatable({}, _set_mt)
@@ -1697,7 +1697,12 @@ local _sys_argv_mt = {
 -- Auto-flush print for server and interactive logging
 local _raw_print = print
 function print(...)
-  _raw_print(...)
+  -- Python semantics: str() every argument, join with a single space.
+  -- Lua's raw print would tab-separate and use %.14g tostring for numbers.
+  local n = select("#", ...)
+  local parts = {}
+  for i = 1, n do parts[i] = _luthon_str((select(i, ...))) end
+  _raw_print(table.concat(parts, " "))
   pcall(function() io.stdout:flush() end)
 end
 
@@ -1806,6 +1811,23 @@ _bytes_mt = {
   __bytes__ = true,
   __tostring = function(t) return t[1] or "" end,
   __len = function(t) return #(t[1] or "") end,
+  __add = function(a, b)
+    local sa = a[1] or ""
+    local sb = type(b) == "table" and (b[1] or "") or tostring(b)
+    return setmetatable({sa .. sb}, _bytes_mt)
+  end,
+  __mul = function(a, b)
+    if type(a) == "number" then a, b = b, a end
+    local s = a[1] or ""
+    local n = type(b) == "number" and b or 0
+    return setmetatable({string.rep(s, n)}, _bytes_mt)
+  end,
+  __eq = function(a, b)
+    if type(b) == "table" then return (a[1] or "") == (b[1] or "") end
+    if type(b) == "string" then return (a[1] or "") == b end
+    return false
+  end,
+  __lt = _luthon_lt,
   __index = function(t, k)
     if type(k) == "number" then
       local s = t[1] or ""
@@ -1891,8 +1913,30 @@ function bytearray(init)
 end
 
 function bytes(s)
-  if type(s) == "table" and getmetatable(s) == _bytearray_mt then
-    return setmetatable({tostring(s)}, _bytes_mt)
+  -- bytes(int) -> n zero bytes; bytes(iterable_of_ints) -> the bytes;
+  -- bytes(str) -> the encoded string; bytes(bytes_like) -> a copy.
+  if type(s) == "number" then
+    local n = math.floor(s)
+    if n < 0 then error("ValueError: negative count", 0) end
+    return setmetatable({string.rep("\0", n)}, _bytes_mt)
+  end
+  if type(s) == "table" then
+    local mt = getmetatable(s)
+    if mt == _bytearray_mt or mt == _bytes_mt then
+      return setmetatable({tostring(s)}, _bytes_mt)
+    end
+    -- Sequence of byte values.
+    local n = #s
+    local out = {}
+    for i = 1, n do
+      local v = s[i]
+      if type(v) == "number" then
+        out[i] = string.char(v % 256)
+      else
+        out[i] = tostring(v)
+      end
+    end
+    return setmetatable({table.concat(out)}, _bytes_mt)
   end
   return setmetatable({tostring(s or "")}, _bytes_mt)
 end
@@ -2920,6 +2964,11 @@ local _raw_float = function(x)
   error("ValueError: could not convert string to float: " .. tostring(x), 0)
 end
 function abs(x) return math.abs(x) end
+local function _luthon_repr_bytes(x)
+  -- Python's bytes repr: b'...' with the same escaping rules as str.
+  local s = rawget(x, 1) or ""
+  return "b" .. string.format("%q", s)
+end
 function repr(x)
   if x == nil or x == _G._luthon_none or (type(x) == "table" and rawget(x, "__is_none__") == true) then return "None" end
   if type(x) == "string" then
@@ -2927,29 +2976,41 @@ function repr(x)
   elseif type(x) == "boolean" then
     return x and "True" or "False"
   elseif type(x) == "table" then
+    local mt = getmetatable(x)
+    if mt and mt.__bytes__ then
+      return _luthon_repr_bytes(x)
+    end
     if x.__repr__ then
       return x:__repr__()
-    elseif getmetatable(x) and getmetatable(x).__repr__ then
-      return getmetatable(x).__repr__(x)
-    elseif getmetatable(x) == _dict_mt or (getmetatable(x) and getmetatable(x).__dict__) then
+    elseif mt and mt.__repr__ then
+      return mt.__repr__(x)
+    elseif mt == _dict_mt or (mt and mt.__dict__) then
       local parts = {}
       for k, v in pairs(x) do
         table.insert(parts, repr(k) .. ": " .. repr(v))
       end
       return "{" .. table.concat(parts, ", ") .. "}"
-    elseif getmetatable(x) == _list_mt then
+    elseif mt == _list_mt or (mt and mt.__list__) then
       local parts = {}
       for i, v in ipairs(x) do
         table.insert(parts, repr(v))
       end
       return "[" .. table.concat(parts, ", ") .. "]"
-    elseif getmetatable(x) == _tuple_mt or x.__tuple__ then
+    elseif mt == _tuple_mt or x.__tuple__ then
       local parts = {}
       for i, v in ipairs(x) do
         table.insert(parts, repr(v))
       end
       if #parts == 1 then return "(" .. parts[1] .. ",)" end
       return "(" .. table.concat(parts, ", ") .. ")"
+    elseif mt and (mt.__set__ or mt.__frozenset__) then
+      local parts = {}
+      for k in pairs(x) do
+        table.insert(parts, repr(k))
+      end
+      table.sort(parts)
+      if mt.__frozenset__ then return "frozenset({" .. table.concat(parts, ", ") .. "})" end
+      return "{" .. table.concat(parts, ", ") .. "}"
     end
   end
   if type(x) == "number" then return _luthon_num_str(x) end
