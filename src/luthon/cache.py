@@ -5,7 +5,7 @@ import json
 import os
 from pathlib import Path
 
-LUTHON_VERSION = "0.10.0"
+LUTHON_VERSION = "0.12.0"
 
 _CACHED_COMPILER_HASH = None
 
@@ -48,12 +48,26 @@ class CompilationCache:
     def _entry_dir(self, path):
         return self.cache_dir / _path_hash(path)
 
-    def lookup(self, path, deps=None):
-        deps = deps or {}
+    def _deps_valid(self, deps):
+        """Validate caller-declared dependencies against the recorded hashes.
+
+        ``deps`` maps module name -> (path, content_hash). A dependency fails
+        validation when its current content hash differs from the recorded one;
+        unreadable or missing dependency files also fail.
+        """
+        for _name, (dpath, dhash) in (deps or {}).items():
+            try:
+                if _content_hash(dpath) != dhash:
+                    return False
+            except OSError:
+                return False
+        return True
+
+    def _valid_meta(self, path):
+        """Load and validate the cache metadata for *path*; returns meta or None."""
         entry = self._entry_dir(path)
         meta_path = entry / "meta.json"
-        out_path = entry / "output.lua"
-        if not meta_path.exists() or not out_path.exists():
+        if not meta_path.exists() or not (entry / "output.lua").exists():
             return None
         try:
             meta = json.loads(meta_path.read_text())
@@ -61,41 +75,25 @@ class CompilationCache:
             return None
         if meta.get("version") != LUTHON_VERSION or meta.get("compiler_hash") != _compiler_hash():
             return None
-        # fast check: stat
         try:
             st = os.stat(path)
         except OSError:
             return None
+        # Tier one: stat (mtime + size) check. Tier two: content hash, only
+        # when the stat check fails (e.g. a same-content touch or a copied file).
         stat_match = (meta.get("mtime") == getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)) and meta.get("size") == st.st_size)
-        if stat_match:
-            # verify content hash for correctness
+        if not stat_match:
             try:
-                ch = _content_hash(path)
-            except OSError:
-                return None
-            if ch == meta.get("content_hash"):
-                # check deps
-                for name, dh in (meta.get("deps") or {}).items():
-                    pass
-                try:
-                    return out_path.read_text()
-                except OSError:
-                    return None
-            return None
-        # correctness check: content hash
-        try:
-            ch = _content_hash(path)
-        except OSError:
-            return None
-        if ch != meta.get("content_hash"):
-            return None
-        # check deps
-        for name, (dpath, dhash) in (deps or {}).items():
-            try:
-                if _content_hash(dpath) != dhash:
+                if _content_hash(path) != meta.get("content_hash"):
                     return None
             except OSError:
                 return None
+        return meta
+
+    def lookup(self, path, deps=None):
+        if self._valid_meta(path) is None or not self._deps_valid(deps):
+            return None
+        out_path = self._entry_dir(path) / "output.lua"
         try:
             return out_path.read_text()
         except OSError:
@@ -128,37 +126,9 @@ class CompilationCache:
 
     def get_cached_output_path(self, path):
         """Returns the Path to output.lua if cache entry is valid, else None."""
-        entry = self._entry_dir(path)
-        meta_path = entry / "meta.json"
-        out_path = entry / "output.lua"
-        if not meta_path.exists() or not out_path.exists():
+        if self._valid_meta(path) is None:
             return None
-        try:
-            meta = json.loads(meta_path.read_text())
-        except (json.JSONDecodeError, OSError):
-            return None
-        if meta.get("version") != LUTHON_VERSION or meta.get("compiler_hash") != _compiler_hash():
-            return None
-        try:
-            st = os.stat(path)
-        except OSError:
-            return None
-        stat_match = (meta.get("mtime") == getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)) and meta.get("size") == st.st_size)
-        if stat_match:
-            try:
-                ch = _content_hash(path)
-            except OSError:
-                return None
-            if ch == meta.get("content_hash"):
-                return out_path
-            return None
-        try:
-            ch = _content_hash(path)
-        except OSError:
-            return None
-        if ch == meta.get("content_hash"):
-            return out_path
-        return None
+        return self._entry_dir(path) / "output.lua"
 
     def invalidate(self, path):
         import shutil

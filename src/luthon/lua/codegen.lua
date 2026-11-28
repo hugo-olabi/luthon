@@ -56,6 +56,71 @@ local function _lua_num_literal(v)
   return string.format("%.17g", v)
 end
 
+-- Decode a quoted Python source string (with escape sequences) into raw bytes.
+local function _decode_py_string(qs)
+  local body = qs
+  if #body >= 2 then
+    local q = body:sub(1, 1)
+    if (q == '"' or q == "'") and body:sub(-1) == q then body = body:sub(2, -2) end
+  end
+  local out = {}
+  local i = 1
+  while i <= #body do
+    local c = body:sub(i, i)
+    if c == "\\" and i < #body then
+      local n = body:sub(i+1, i+1)
+      if n == "n" then out[#out+1] = "\10"; i = i + 2
+      elseif n == "t" then out[#out+1] = "\9"; i = i + 2
+      elseif n == "r" then out[#out+1] = "\13"; i = i + 2
+      elseif n == "a" then out[#out+1] = "\7"; i = i + 2
+      elseif n == "b" then out[#out+1] = "\8"; i = i + 2
+      elseif n == "f" then out[#out+1] = "\12"; i = i + 2
+      elseif n == "v" then out[#out+1] = "\11"; i = i + 2
+      elseif n == "0" then out[#out+1] = "\0"; i = i + 2
+      elseif n == "x" then
+        local hex = body:sub(i+2, i+3)
+        local val = tonumber(hex, 16)
+        if val then out[#out+1] = string.char(val); i = i + 4 else out[#out+1] = "x"; i = i + 2 end
+      elseif n:match("%d") then
+        local digits = body:match("^%d%d?%d?", i+1)
+        out[#out+1] = string.char(tonumber(digits))
+        i = i + 1 + #digits
+      else
+        out[#out+1] = n; i = i + 2
+      end
+    else
+      out[#out+1] = c; i = i + 1
+    end
+  end
+  return table.concat(out)
+end
+
+-- Escape a raw byte string into a byte-exact Lua double-quoted literal.
+local function _lua_str_literal(s)
+  local out = {'"'}
+  for i = 1, #s do
+    local b = string.byte(s, i)
+    local c = string.sub(s, i, i)
+    if c == '"' then
+      out[#out+1] = '\\"'
+    elseif c == '\\' then
+      out[#out+1] = '\\\\'
+    elseif b == 10 then
+      out[#out+1] = '\\n'
+    elseif b == 13 then
+      out[#out+1] = '\\r'
+    elseif b == 9 then
+      out[#out+1] = '\\t'
+    elseif b >= 32 and b < 127 then
+      out[#out+1] = c
+    else
+      out[#out+1] = string.format("\\%03d", b)
+    end
+  end
+  out[#out+1] = '"'
+  return table.concat(out)
+end
+
 local function _escape_for_quotes(s, q)
   return (s:gsub("(\\*)(" .. q .. ")", function(slashes, quote)
     if #slashes % 2 == 0 then
@@ -80,6 +145,10 @@ local function _emit(ins)
       return ins.result .. " = false"
     end
     if v == nil then
+      if args[3] == true then
+        -- Distinguishable None marker from the Lua-side lowerer.
+        return ins.result .. " = _G._luthon_none"
+      end
       return ins.result .. " = nil"
     end
     if type(v) == "string" then
@@ -171,7 +240,7 @@ local function _emit(ins)
     elseif op == "pos" or op == "uadd" or op == "+" then
       return ins.result .. " = +" .. args[2]
     elseif op == "not" then
-      return ins.result .. " = not " .. args[2]
+      return ins.result .. " = (not _luthon_truthy(" .. args[2] .. "))"
     elseif op == "inv" or op == "invert" or op == "~" then
       return ins.result .. " = bit.bnot(" .. args[2] .. ")"
     end
@@ -215,7 +284,9 @@ local function _emit(ins)
     end
     return "if _luthon_truthy(" .. args[1] .. ") then goto " .. args[2] .. " else goto " .. args[3] .. " end"
   elseif o == "BRANCH_NONE" then
-    return "if " .. args[1] .. " == nil or " .. args[1] .. " == _G.None then goto " .. args[2] .. " end"
+    -- nil is the sole iterator-exhaustion marker; the None sentinel is a
+    -- legitimate element and must not terminate a loop.
+    return "if " .. args[1] .. " == nil then goto " .. args[2] .. " end"
   elseif o == "BRANCH_TRUE" then
     if #args >= 3 and args[3] == "bool" then
       return "if " .. args[1] .. " then goto " .. args[2] .. " end"
@@ -271,7 +342,7 @@ local function _emit(ins)
         l_expr = "(" .. tostring(lower) .. " + 1)"
       end
     end
-    return ins.result .. " = (string.byte(" .. tostring(s) .. ", " .. l_expr .. ") " .. mapped_op .. " " .. tostring(ord_c) .. ")"
+    return ins.result .. " = (_luthon_byte_at(" .. tostring(s) .. ", " .. l_expr .. ") " .. mapped_op .. " " .. tostring(ord_c) .. ")"
   elseif o == "BYTE_SUBSCR" then
     local tbl = args[1]
     local s = args[2]
@@ -287,7 +358,7 @@ local function _emit(ins)
         l_expr = "(" .. tostring(lower) .. " + 1)"
       end
     end
-    return ins.result .. " = _" .. tostring(tbl) .. "_bytes[(string.byte(" .. tostring(s) .. ", " .. l_expr .. ") or 0)]"
+    return ins.result .. " = _" .. tostring(tbl) .. "_bytes[(_luthon_byte_at(" .. tostring(s) .. ", " .. l_expr .. ") or 0)]"
   elseif o == "IS_INSTANCE" then
     local val = tostring(args[1])
     local cls = tostring(args[2]):lower()
@@ -295,8 +366,10 @@ local function _emit(ins)
       return ins.result .. " = (type(" .. val .. ") == 'number' or type(" .. val .. ") == 'boolean')"
     elseif cls == "float" then
       return ins.result .. " = (type(" .. val .. ") == 'number')"
-    elseif cls == "str" or cls == "bytes" or cls == "string" then
+    elseif cls == "str" or cls == "string" then
       return ins.result .. " = (type(" .. val .. ") == 'string')"
+    elseif cls == "bytes" then
+      return ins.result .. " = (type(" .. val .. ") == 'table' and (getmetatable(" .. val .. ") == _bytes_mt or getmetatable(" .. val .. ") == _G._bytes_mt or (getmetatable(" .. val .. ") and getmetatable(" .. val .. ").__bytes__)))"
     elseif cls == "bool" or cls == "boolean" then
       return ins.result .. " = (type(" .. val .. ") == 'boolean')"
     elseif cls == "list" then
@@ -310,7 +383,13 @@ local function _emit(ins)
     end
   elseif o == "POPULATE_BYTE_DISPATCH" then
     local tbl = tostring(args[1])
-    return "for _k, _v in pairs(" .. tbl .. " or {}) do if type(_k) == 'string' and #_k == 1 then _" .. tbl .. "_bytes[string.byte(_k)] = _v end end; _G._" .. tbl .. "_bytes = _" .. tbl .. "_bytes"
+    -- Keys may be 1-char strings or bytes values (normalized to "\1b" .. c
+    -- by the dict key path).
+    return "for _k, _v in pairs(" .. tbl .. " or {}) do "
+      .. "local _kb = nil; "
+      .. "if type(_k) == 'string' and #_k == 1 then _kb = _k end; "
+      .. "if type(_k) == 'string' and #_k == 2 and string.byte(_k, 1) == 1 and string.byte(_k, 2) == 98 then _kb = string.char(string.byte(_k, 2)) end; "
+      .. "if _kb then _" .. tbl .. "_bytes[string.byte(_kb)] = _v end end; _G._" .. tbl .. "_bytes = _" .. tbl .. "_bytes"
   elseif o == "CMP" then
     local c = _CMP_MAP[args[1]] or args[1]
     if c == "_luthon_in" or c == "_luthon_not_in" then
@@ -393,12 +472,18 @@ local function _emit(ins)
     return ins.result .. " = " .. args[1]
   elseif o == "MAKE_LIST" then
     if #args > 0 then
-      return ins.result .. " = setmetatable({" .. table.concat(args, ", ") .. "}, _list_mt)"
+      -- Normalize nil elements (e.g. implicit-return call results) to the
+      -- None sentinel so Lua table holes cannot truncate lists.
+      local elems = {}
+      for i, a in ipairs(args) do elems[i] = "(" .. a .. " == nil and _G._luthon_none or " .. a .. ")" end
+      return ins.result .. " = setmetatable({" .. table.concat(elems, ", ") .. "}, _list_mt)"
     end
     return ins.result .. " = setmetatable({}, _list_mt)"
   elseif o == "MAKE_TUPLE" then
     if #args > 0 then
-      return ins.result .. " = setmetatable({" .. table.concat(args, ", ") .. "}, _tuple_mt)"
+      local elems = {}
+      for i, a in ipairs(args) do elems[i] = "(" .. a .. " == nil and _G._luthon_none or " .. a .. ")" end
+      return ins.result .. " = setmetatable({" .. table.concat(elems, ", ") .. "}, _tuple_mt)"
     end
     return ins.result .. " = setmetatable({}, _tuple_mt)"
   elseif o == "MAKE_2TUPLE" then
@@ -423,7 +508,9 @@ local function _emit(ins)
   elseif o == "MAKE_CLASS" then
     return ins.result .. " = " .. args[1]
   elseif o == "MAKE_SET" then
-    return ins.result .. " = {}"
+    return ins.result .. " = setmetatable({}, _set_mt)"
+  elseif o == "MAKE_BYTES" then
+    return ins.result .. " = setmetatable({" .. _lua_str_literal(_decode_py_string(args[1])) .. "}, _bytes_mt)"
   elseif o == "MAKE_TABLE" then
     return ins.result .. " = {}"
   elseif o == "DEFAULT_ARG" then
@@ -477,11 +564,16 @@ local function _emit(ins)
       return t .. "[" .. args[2] .. " + 1] = " .. val
     end
   elseif o == "SET_ADD" then
-    return args[1] .. "[#" .. args[1] .. "+1] = " .. args[2]
+    -- Sets are key-style tables (member -> true), matching the set() builtin.
+    return args[1] .. "[(" .. args[2] .. " == nil and _G._luthon_none or " .. args[2] .. ")] = true"
   elseif o == "DICT_SET" then
-    return args[1] .. "[" .. args[2] .. "] = " .. args[3]
+    -- Normalize nil keys/values to the None sentinel.
+    local k = args[2]
+    if args[4] ~= "raw_key" then k = "(" .. args[2] .. " == nil and _G._luthon_none or " .. args[2] .. ")" end
+    local v = "(" .. args[3] .. " == nil and _G._luthon_none or " .. args[3] .. ")"
+    return args[1] .. "[" .. k .. "] = " .. v
   elseif o == "LIST_APPEND" then
-    return args[1] .. "[#" .. args[1] .. "+1] = " .. args[2]
+    return args[1] .. "[#" .. args[1] .. "+1] = (" .. args[2] .. " == nil and _G._luthon_none or " .. args[2] .. ")"
   elseif o == "LIST_EXTEND" then
     local obj, seq = args[1], args[2]
     return "for _i = 1, #" .. seq .. " do " .. obj .. "[#" .. obj .. " + 1] = " .. seq .. "[_i] end"
@@ -515,6 +607,8 @@ local function _emit(ins)
   elseif o == "STR_JOIN" then
     local sep = tostring(args[1])
     local seq = tostring(args[2])
+    -- Only reached when the separator is a proven string constant;
+    -- bytes separators stay on _luthon_fast_join.
     return ins.result .. " = table.concat(" .. seq .. ", " .. sep .. ")"
   elseif o == "NEXT" then
     return ins.result .. " = " .. args[1] .. "()"

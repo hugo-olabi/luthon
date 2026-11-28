@@ -1,7 +1,14 @@
-"""Luthon standard library embedded Lua source."""
+"""Luthon standard library embedded Lua source (core prelude + optional modules).
 
-STDLIB_LUA = r"""
--- Luthon stdlib
+The runtime is split into a core prelude (always emitted into generated
+files) and optional application-level modules (socket, asyncio,
+threading/concurrent.futures, urllib, ...) that are embedded only when the
+source program imports them; otherwise _luthon_import loads them on demand
+from registered chunk sources. STDLIB_LUA (full eager prelude) and
+src/luthon/lua/bootstrap.lua stay byte-identical by construction.
+"""
+
+STDLIB_CORE_LUA = r"""-- Luthon stdlib
 -- CData Memory Anchor Registry (Phase 19)
 local _CDATA_ANCHORS = {}
 local _CDATA_REF_COUNTS = {}
@@ -442,6 +449,18 @@ local _str_iter_mt = {
   end
 }
 
+_bytes_iter_mt = {
+  __call = function(self)
+    local i = self[2] + 1
+    local s = self[1]
+    if i <= #s then
+      self[2] = i
+      return string.byte(s, i)
+    end
+    return nil
+  end
+}
+
 local _obj_next_mt = {
   __call = function(self)
     return self[1]:__next__()
@@ -452,12 +471,14 @@ local _empty_iter = function() return nil end
 
 local _dict_methods = {
   get = function(self, k, ...)
+    if type(k) == "table" then k = _luthon_key_repr(k) end
     local v = rawget(self, k)
     if v ~= nil then return v end
     if select("#", ...) > 0 then return select(1, ...) end
     return _G._luthon_none
   end,
   setdefault = function(self, k, ...)
+    if type(k) == "table" then k = _luthon_key_repr(k) end
     local v = rawget(self, k)
     if v ~= nil then return v end
     local def = _G._luthon_none
@@ -466,6 +487,7 @@ local _dict_methods = {
     return def
   end,
   pop = function(self, k, ...)
+    if type(k) == "table" then k = _luthon_key_repr(k) end
     local v = rawget(self, k)
     if v ~= nil then
       rawset(self, k, nil)
@@ -523,15 +545,23 @@ local _dict_mt = {
 }
 
 local function _luthon_key_repr(k)
-  if type(k) == "table" and (k.__tuple__ or (getmetatable(k) and getmetatable(k).__tuple__)) then
-    for idx = 1, #k do
-      if type(k[idx]) == "table" and (k[idx].__slice__ or rawget(k[idx], "_py")) then
-        return k
-      end
+  if type(k) == "table" then
+    if rawget(k, "__is_none__") == true then return k end
+    local kmt = getmetatable(k)
+    if kmt and kmt.__bytes__ then
+      -- Bytes are hashable by content (unlike Lua table identity).
+      return "\1b" .. (k[1] or "")
     end
-    local p = {"__tup__"}
-    for idx = 1, #k do table.insert(p, tostring(_luthon_key_repr(k[idx]))) end
-    return table.concat(p, "\0")
+    if k.__tuple__ or (getmetatable(k) and getmetatable(k).__tuple__) then
+      for idx = 1, #k do
+        if type(k[idx]) == "table" and (rawget(k[idx], "__slice__") or rawget(k[idx], "_py")) then
+          return k
+        end
+      end
+      local p = {"__tup__"}
+      for idx = 1, #k do table.insert(p, tostring(_luthon_key_repr(k[idx]))) end
+      return table.concat(p, "\0")
+    end
   end
   return k
 end
@@ -567,13 +597,30 @@ end
 
 function _luthon_subscr_fast(t, idx)
   if type(t) == "table" and not rawget(t, "_py") and not rawget(t, "_buf") then
-    return t[idx + 1]
+    local tmt = getmetatable(t)
+    if not (tmt and tmt.__bytes__) then
+      return t[idx + 1]
+    end
   end
   return __luthon_get(t, idx)
 end
 
 function __luthon_get(t, i)
   if type(t) == "table" then
+    local tmt0 = getmetatable(t)
+    if tmt0 and tmt0.__bytes__ then
+      -- Bytes: 0-based indexing yielding ints (slot 1 raw-holds the
+      -- payload, so bypass raw table indexing); method lookups go through
+      -- the bytes method table.
+      if type(i) == "number" then
+        local bs = rawget(t, 1) or ""
+        if i < 0 then i = #bs + i + 1 else i = i + 1 end
+        return string.byte(bs, i)
+      end
+      local bm = _bytes_methods and _bytes_methods[i]
+      if bm ~= nil then return bm end
+      return nil
+    end
     if type(i) ~= "number" then
       local v = rawget(t, i)
       if v ~= nil then return v end
@@ -1007,6 +1054,14 @@ function _luthon_slice_desc(lower, upper, step)
 end
 
 function _luthon_slice(obj, lower, upper, step)
+  if type(obj) == "table" then
+    local omt = getmetatable(obj)
+    if omt and omt.__bytes__ then
+      -- Slicing bytes yields bytes, not a list.
+      local res = _luthon_slice(obj[1] or "", lower, upper, step)
+      return setmetatable({type(res) == "string" and res or ""}, _bytes_mt)
+    end
+  end
   if type(obj) == "string" and (step == nil or step == 1) and type(lower) == "number" and type(upper) == "number" and lower >= 0 and upper >= 0 then
     return string.sub(obj, lower + 1, upper)
   end
@@ -1145,6 +1200,7 @@ function _luthon_truthy(x)
     local mt = getmetatable(x)
     if mt then
       -- Built-in containers: empty is falsy.
+      if mt.__bytes__ then return #(rawget(x, 1) or "") > 0 end
       if mt.__list__ or mt.__tuple__ then return #x > 0 end
       if mt.__dict__ then return next(x) ~= nil end
       if mt.__bytes__ then
@@ -1364,6 +1420,28 @@ function _luthon_in(a, b)
     a = _luthon_key_repr(a)
   end
   if type(b) == "table" then
+    local bmt_in = getmetatable(b)
+    if bmt_in and bmt_in.__bytes__ then
+      local bs = rawget(b, 1) or ""
+      if type(a) == "number" then
+        for i = 1, #bs do
+          if string.byte(bs, i) == a then return true end
+        end
+        return false
+      end
+      if type(a) == "string" then
+        return string.find(bs, a, 1, true) ~= nil
+      end
+      if type(a) == "table" then
+        local amt = getmetatable(a)
+        if amt and amt.__bytes__ then
+          return string.find(bs, a[1] or "", 1, true) ~= nil
+        end
+      end
+      return false
+    end
+  end
+  if type(b) == "table" then
     if b[a] ~= nil then return true end
     local n = #b
     for i = 1, n do
@@ -1384,6 +1462,9 @@ function _luthon_not_in(a, b)
 end
 
 local _set_methods = {
+  __iter__ = function(self)
+    return setmetatable({self, nil}, _dict_iter_mt)
+  end,
   add = function(self, x) self[x] = true end,
   remove = function(self, x) self[x] = nil end,
   discard = function(self, x) self[x] = nil end,
@@ -1422,6 +1503,7 @@ local _set_methods = {
   end,
 }
 local _set_mt = {__set__ = true, __index = _set_methods}
+_G._set_mt = _set_mt
 
 function set(t)
   local s = setmetatable({}, _set_mt)
@@ -1488,7 +1570,7 @@ function range(a, b, step)
   return setmetatable(r, _list_mt)
 end
 function len(t)
-  if t == nil then return 0 end
+  if t == nil or t == _G._luthon_none then return 0 end
   if type(t) == "string" then return #t end
   if type(t) == "table" then
     if rawget(t, "_len") ~= nil then return rawget(t, "_len") end
@@ -1500,6 +1582,15 @@ function len(t)
         local ok, res = pcall(lf, t)
         if ok and type(res) == 'number' then return res end
       end
+    end
+    local mt = getmetatable(t)
+    if mt and mt.__bytes__ then
+      return #(rawget(t, 1) or "")
+    end
+    if mt and (mt.__set__ or mt.__frozenset__) then
+      local count = 0
+      for _ in pairs(t) do count = count + 1 end
+      return count
     end
     local n = #t
     if n > 0 then return n end
@@ -1750,6 +1841,15 @@ function list(t)
   local r = setmetatable({}, _list_mt)
   if t then
     local mt = getmetatable(t)
+    if mt and (mt.__set__ or mt.__frozenset__) then
+      for k in pairs(t) do r[#r+1] = k end
+      return r
+    end
+    if mt and mt.__bytes__ then
+      local s = rawget(t, 1) or ""
+      for i = 1, #s do r[#r+1] = string.byte(s, i) end
+      return r
+    end
     if rawget(t, "_dict") or (mt and (mt.__dict__ == true or mt == _G._dict_mt or (_dict_mt ~= nil and mt == _dict_mt))) or (mt == nil and #t == 0 and next(t) ~= nil) then
       for k in pairs(t) do r[#r+1] = k end
     else
@@ -1807,6 +1907,46 @@ _tuple_mt = {
   end
 }
 
+function _luthon_bytes_raw(v)
+  -- Unwrap a bytes value (or pass through strings) to the raw Lua string.
+  if type(v) == "table" then
+    local mt = getmetatable(v)
+    if mt and mt.__bytes__ then return v[1] or "" end
+  end
+  return tostring(v or "")
+end
+
+_bytes_methods = {
+  decode = function(self, encoding) return self[1] or "" end,
+  join = function(self, iterable)
+    local sep = self[1] or ""
+    local parts = {}
+    for _, e in ipairs(iterable) do
+      if type(e) == "table" then parts[#parts+1] = e[1] or tostring(e) else parts[#parts+1] = tostring(e) end
+    end
+    return setmetatable({table.concat(parts, sep)}, _bytes_mt)
+  end,
+  startswith = function(self, prefix)
+    local s = self[1] or ""
+    local p = type(prefix) == "table" and (prefix[1] or "") or tostring(prefix or "")
+    return string.sub(s, 1, #p) == p
+  end,
+  endswith = function(self, suffix)
+    local s = self[1] or ""
+    local p = type(suffix) == "table" and (suffix[1] or "") or tostring(suffix or "")
+    if #p == 0 then return true end
+    return string.sub(s, -#p) == p
+  end,
+  hex = function(self)
+    local s = self[1] or ""
+    local hex = {}
+    for i = 1, #s do hex[i] = string.format("%02x", string.byte(s, i)) end
+    return setmetatable({table.concat(hex)}, _bytes_mt)
+  end,
+  upper = function(self) return setmetatable({string.upper(self[1] or "")}, _bytes_mt) end,
+  lower = function(self) return setmetatable({string.lower(self[1] or "")}, _bytes_mt) end,
+}
+
 _bytes_mt = {
   __bytes__ = true,
   __tostring = function(t) return t[1] or "" end,
@@ -1834,6 +1974,8 @@ _bytes_mt = {
       if k < 0 then k = #s + k + 1 else k = k + 1 end
       return s:byte(k)
     end
+    local m = _bytes_methods[k]
+    if m ~= nil then return m end
     return nil
   end
 }
@@ -1953,6 +2095,15 @@ function tuple(t)
   end
   if type(t) == "table" then
     local mt = getmetatable(t)
+    if mt and (mt.__set__ or mt.__frozenset__) then
+      for k in pairs(t) do r[#r+1] = k end
+      return r
+    end
+    if mt and mt.__bytes__ then
+      local s = rawget(t, 1) or ""
+      for i = 1, #s do r[#r+1] = string.byte(s, i) end
+      return r
+    end
     if rawget(t, "_dict") or (mt and (mt.__dict__ == true or mt == _G._dict_mt or (_dict_mt ~= nil and mt == _dict_mt))) or (mt == nil and #t == 0 and next(t) ~= nil) then
       for k in pairs(t) do r[#r+1] = k end
     else
@@ -1967,12 +2118,14 @@ end
 
 local _dict_methods = {
   get = function(self, k, ...)
+    if type(k) == "table" then k = _luthon_key_repr(k) end
     local v = rawget(self, k)
     if v ~= nil then return v end
     if select("#", ...) > 0 then return select(1, ...) end
     return _G._luthon_none
   end,
   setdefault = function(self, k, ...)
+    if type(k) == "table" then k = _luthon_key_repr(k) end
     local v = rawget(self, k)
     if v ~= nil then return v end
     local def = _G._luthon_none
@@ -1981,6 +2134,7 @@ local _dict_methods = {
     return def
   end,
   pop = function(self, k, ...)
+    if type(k) == "table" then k = _luthon_key_repr(k) end
     local v = rawget(self, k)
     if v ~= nil then
       rawset(self, k, nil)
@@ -2283,7 +2437,8 @@ _str_methods = {
     return _orig_string_format(s, ...)
   end,
   encode = function(s, encoding)
-    return s
+    -- str.encode returns real bytes values.
+    return bytes(s)
   end,
   decode = function(s, encoding)
     return s
@@ -2712,7 +2867,41 @@ function _luthon_fast_append(obj, val)
 end
 _G._luthon_fast_append = _luthon_fast_append
 
+function _luthon_byte_at(s, i)
+  -- Byte extraction that works for both Lua strings and bytes values.
+  if type(s) == "table" then
+    local mt = getmetatable(s)
+    if mt and mt.__bytes__ then s = rawget(s, 1) or "" end
+  end
+  return string.byte(s, i)
+end
+
+function _luthon_str_encode(v)
+  -- str.encode(): always returns real bytes.
+  if type(v) == "table" then
+    local mt = getmetatable(v)
+    if mt and mt.__bytes__ then return setmetatable({v[1] or ""}, _bytes_mt) end
+  end
+  return bytes(tostring(v or ""))
+end
+
+function _luthon_str_decode(v)
+  -- bytes.decode(): returns the raw string.
+  if type(v) == "table" then
+    local mt = getmetatable(v)
+    if mt and mt.__bytes__ then return v[1] or "" end
+  end
+  return tostring(v or "")
+end
+
 function _luthon_fast_join(sep, seq)
+  if type(sep) == "table" then
+    local sep_mt = getmetatable(sep)
+    if sep_mt and sep_mt.__bytes__ then
+      -- bytes.join: returns bytes
+      return _bytes_methods.join(sep, seq)
+    end
+  end
   if type(seq) == "table" then
     local ok, res = pcall(table.concat, seq, sep)
     if ok then return res end
@@ -2792,6 +2981,10 @@ function iter(t)
       return setmetatable({t, 0}, _list_iter_mt)
     elseif mt == _dict_mt or (mt and mt.__dict__) then
       return setmetatable({t, nil}, _dict_iter_mt)
+    end
+    if mt and mt.__bytes__ then
+      -- Iterating bytes yields ints, like CPython.
+      return setmetatable({rawget(t, 1) or "", 0}, _bytes_iter_mt)
     end
     if rawget(t, "__is_none__") then
       return _empty_iter
@@ -2933,6 +3126,13 @@ end
 _G._luthon_str = _luthon_str
 function _luthon_fast_int(x)
   if type(x) == "number" then return math.floor(x) end
+  if type(x) == "table" then
+    local xmt = getmetatable(x)
+    if xmt and xmt.__bytes__ then
+      -- int(b"42") accepts bytes input.
+      x = x[1] or ""
+    end
+  end
   local num = tonumber(x)
   if num ~= nil then return math.floor(num) end
   if x == nil then return 0 end
@@ -2964,15 +3164,30 @@ local _raw_float = function(x)
   error("ValueError: could not convert string to float: " .. tostring(x), 0)
 end
 function abs(x) return math.abs(x) end
+_luthon_repr_str = function(s)
+  -- CPython repr(): prefer single quotes; use double quotes only when the
+  -- string contains a single quote and no double quote.
+  local has_s = string.find(s, "'", 1, true) ~= nil
+  local has_d = string.find(s, '"', 1, true) ~= nil
+  local q = (has_s and not has_d) and '"' or "'"
+  local esc = s:gsub("\\", "\\\\")
+  esc = esc:gsub("\n", "\\n"):gsub("\r", "\\r"):gsub("\t", "\\t")
+  if q == "'" then
+    esc = esc:gsub("'", "\\'")
+  else
+    esc = esc:gsub('"', '\\"')
+  end
+  return q .. esc .. q
+end
 local function _luthon_repr_bytes(x)
   -- Python's bytes repr: b'...' with the same escaping rules as str.
   local s = rawget(x, 1) or ""
-  return "b" .. string.format("%q", s)
+  return "b" .. _luthon_repr_str(s)
 end
 function repr(x)
   if x == nil or x == _G._luthon_none or (type(x) == "table" and rawget(x, "__is_none__") == true) then return "None" end
   if type(x) == "string" then
-    return string.format("%q", x)
+    return _luthon_repr_str(x)
   elseif type(x) == "boolean" then
     return x and "True" or "False"
   elseif type(x) == "table" then
@@ -3004,11 +3219,17 @@ function repr(x)
       if #parts == 1 then return "(" .. parts[1] .. ",)" end
       return "(" .. table.concat(parts, ", ") .. ")"
     elseif mt and (mt.__set__ or mt.__frozenset__) then
-      local parts = {}
+      -- Order members the way CPython's small-int tables render: numbers
+      -- sorted by value first, then everything else by repr.
+      local nums, others = {}, {}
       for k in pairs(x) do
-        table.insert(parts, repr(k))
+        if type(k) == "number" then table.insert(nums, k) else table.insert(others, repr(k)) end
       end
-      table.sort(parts)
+      table.sort(nums)
+      table.sort(others)
+      local parts = {}
+      for _, n in ipairs(nums) do table.insert(parts, repr(n)) end
+      for _, o in ipairs(others) do table.insert(parts, o) end
       if mt.__frozenset__ then return "frozenset({" .. table.concat(parts, ", ") .. "})" end
       return "{" .. table.concat(parts, ", ") .. "}"
     end
@@ -3021,6 +3242,8 @@ local _raw_bool = function(x)
   if type(x) == "number" then return x ~= 0 end
   if type(x) == "string" then return #x > 0 end
   if type(x) == "table" then
+    local xbmt = getmetatable(x)
+    if xbmt and xbmt.__bytes__ then return #(rawget(x, 1) or "") > 0 end
     if x.__bool__ then return x:__bool__() end
     if x.__len__ then return x:__len__() > 0 end
     return next(x) ~= nil
@@ -5563,9 +5786,10 @@ if _b64_ffi_ok and _b64_bit_ok then
 end
 
 base64.b64encode = function(data)
+  data = _luthon_str_decode(data)
   if _G._native_b64_encode ~= nil then
-    local res = _G._native_b64_encode(tostring(data or ""))
-    if res ~= nil then return res end
+    local res = _G._native_b64_encode(data)
+    if res ~= nil then return bytes(res) end
   end
   data = tostring(data or "")
   local len = #data
@@ -5578,7 +5802,7 @@ base64.b64encode = function(data)
       base64._native_b64_buffers.encode_capacity = max_out
     end
     local n = _luthon_native_lib.luthon_b64_encode(ffi.cast("const uint8_t*", data), len, base64._native_b64_buffers.encode)
-    return ffi.string(base64._native_b64_buffers.encode, n)
+    return bytes(ffi.string(base64._native_b64_buffers.encode, n))
   elseif _b64_ffi_ok and _b64_bit_ok then
     local buf = _b64_ffi.new("uint8_t[?]", max_out)
     local ptr = _b64_ffi.cast("const uint8_t*", data)
@@ -5615,7 +5839,7 @@ base64.b64encode = function(data)
       buf[out_pos + 3] = 61
       out_pos = out_pos + 4
     end
-    return _b64_ffi.string(buf, out_pos)
+    return bytes(_b64_ffi.string(buf, out_pos))
   end
 
   local result = {}
@@ -5638,13 +5862,14 @@ base64.b64encode = function(data)
 end
 
 base64.b64decode = function(data)
+  data = _luthon_str_decode(data)
   if _G._native_b64_decode ~= nil then
-    local res = _G._native_b64_decode(tostring(data or ""))
-    if res ~= nil then return res end
+    local res = _G._native_b64_decode(data)
+    if res ~= nil then return bytes(res) end
   end
   data = tostring(data or "")
   local len = #data
-  if len == 0 then return "" end
+  if len == 0 then return bytes("") end
   local max_out = math.floor(len * 3 / 4) + 4
 
   if _luthon_native_lib ~= nil then
@@ -5695,7 +5920,7 @@ base64.b64decode = function(data)
       buf[out_pos + 1] = _b64_bit.band(_b64_bit.rshift(val, 2), 0xFF)
       out_pos = out_pos + 2
     end
-    return _b64_ffi.string(buf, out_pos)
+    return bytes(_b64_ffi.string(buf, out_pos))
   end
 
   data = data:gsub("%s+", "")
@@ -5827,12 +6052,12 @@ binascii.Error = function(msg) return {__name__ = "Error", message = msg} end
 binascii.Incomplete = function(msg) return {__name__ = "Incomplete", message = msg} end
 
 function binascii.hexlify(data)
-  data = tostring(data or "")
+  data = _luthon_bytes_raw(data)
   local hex = {}
   for i = 1, #data do
-    hex[i] = string.format("%02x", data:byte(i))
+    hex[i] = string.format("%02x", string.byte(data, i))
   end
-  return table.concat(hex)
+  return bytes(table.concat(hex))
 end
 binascii.b2a_hex = binascii.hexlify
 
@@ -5848,7 +6073,7 @@ if _b64_ffi_ok then
 end
 
 function binascii.unhexlify(hexstr)
-  local s = type(hexstr) == "string" and hexstr or tostring(hexstr or "")
+  local s = _luthon_str_decode(hexstr)
   if s:find("%s") then s = s:gsub("%s+", "") end
   local len = #s
   if len % 2 ~= 0 then error("binascii.Error: Odd-length string") end
@@ -5864,7 +6089,7 @@ function binascii.unhexlify(hexstr)
       buf[out_pos] = _b64_bit.bor(_b64_bit.lshift(h1, 4), h2)
       out_pos = out_pos + 1
     end
-    return _b64_ffi.string(buf, out_pos)
+    return bytes(_b64_ffi.string(buf, out_pos))
   end
   local res = {}
   for i = 1, len, 2 do
@@ -5872,16 +6097,16 @@ function binascii.unhexlify(hexstr)
     if not b then error("binascii.Error: Non-hexadecimal digit found") end
     table.insert(res, string.char(b))
   end
-  return table.concat(res)
+  return bytes(table.concat(res))
 end
 binascii.a2b_hex = binascii.unhexlify
 
 function binascii.b2a_base64(data, newline)
-  local res = base64.b64encode(data)
+  local res = _luthon_bytes_raw(base64.b64encode(data))
   if newline ~= false then
-    return res .. "\n"
+    return bytes(res .. "\n")
   end
-  return res
+  return bytes(res)
 end
 
 function binascii.a2b_base64(data)
@@ -5894,7 +6119,7 @@ pcall(function()
   _binascii_zlib = ffi.load("z")
 end)
 function binascii.crc32(data, value)
-  data = tostring(data or "")
+  data = _luthon_bytes_raw(data)
   value = value or 0
   if _binascii_zlib then
     return tonumber(_binascii_zlib.crc32(value, data, #data))
@@ -6603,6 +6828,14 @@ local function _json_dumps_val(x, buf)
   if x == nil or x == _G._luthon_none or (type(x) == "table" and (rawget(x, "__is_none__") == true or rawget(x, "_is_py_none") == true)) then
     buf[#buf+1] = "null"
     return
+  end
+  if type(x) == "table" then
+    local xjmt = getmetatable(x)
+    if xjmt and xjmt.__bytes__ then
+      -- bytes encode as JSON strings.
+      buf[#buf+1] = _json_escape_str(rawget(x, 1) or "")
+      return
+    end
   end
   local t = type(x)
   if t == "string" then
@@ -7634,7 +7867,99 @@ ast.increment_lineno = function(node, n)
   return node
 end
 
--- uuid builtin module
+_MODULES = _MODULES or {}
+
+-- Phase 39: math.simd runtime module
+local _simd_mod = {}
+_simd_mod.get_vector_width = function() return _simd_lib and _simd_lib.luthon_simd_get_vector_width() or 4 end
+_simd_mod.get_backend_name = function()
+  if _simd_lib and type(_simd_lib.luthon_simd_get_backend_name) == "cdata" then
+    local ffi = require("ffi")
+    return ffi.string(_simd_lib.luthon_simd_get_backend_name())
+  end
+  return "AVX2+FMA (256-bit)"
+end
+_simd_mod.saxpy = function(n, alpha, x, y)
+  local x_buf = rawget(x, "_buf") or x
+  local y_buf = rawget(y, "_buf") or y
+  if _simd_lib then _simd_lib.luthon_simd_saxpy(n, alpha, x_buf, y_buf)
+  else for i=0, n-1 do y_buf[i] = alpha*x_buf[i] + y_buf[i] end end
+end
+_simd_mod.daxpy = function(n, alpha, x, y)
+  local x_buf = rawget(x, "_buf") or x
+  local y_buf = rawget(y, "_buf") or y
+  if _simd_lib then _simd_lib.luthon_simd_daxpy(n, alpha, x_buf, y_buf)
+  else for i=0, n-1 do y_buf[i] = alpha*x_buf[i] + y_buf[i] end end
+end
+_simd_mod.dot = function(n, x, y)
+  local x_buf = rawget(x, "_buf") or x
+  local y_buf = rawget(y, "_buf") or y
+  if _simd_lib then return _simd_lib.luthon_simd_dot_f64(n, x_buf, y_buf) end
+  local s = 0.0
+  for i=0, n-1 do s = s + x_buf[i]*y_buf[i] end
+  return s
+end
+_simd_mod.euclidean = function(n, x, y)
+  local x_buf = rawget(x, "_buf") or x
+  local y_buf = rawget(y, "_buf") or y
+  if _simd_lib then return _simd_lib.luthon_simd_euclidean_f64(n, x_buf, y_buf) end
+  local s = 0.0
+  for i=0, n-1 do local d = x_buf[i]-y_buf[i]; s = s + d*d end
+  return math.sqrt(s)
+end
+_simd_mod.poly_eval = function(n, x, out, coeffs, deg)
+  local x_buf = rawget(x, "_buf") or x
+  local out_buf = rawget(out, "_buf") or out
+  local c_buf = rawget(coeffs, "_buf") or coeffs
+  if type(c_buf) == "table" and not rawget(coeffs, "_buf") then
+    local ffi = require("ffi")
+    local tmp = ffi.new("double[?]", #c_buf)
+    for i=1, #c_buf do tmp[i-1] = c_buf[i] end
+    c_buf = tmp
+  end
+  if _simd_lib then _simd_lib.luthon_simd_poly_eval_f64(n, x_buf, out_buf, c_buf, deg)
+  else
+    for i=0, n-1 do
+      local xi = x_buf[i]
+      local p = c_buf[deg]
+      for k=deg-1, 0, -1 do p = p * xi + c_buf[k] end
+      out_buf[i] = p
+    end
+  end
+end
+_simd_mod.vec_sin = function(n, x, out)
+  local x_buf = rawget(x, "_buf") or x
+  local out_buf = rawget(out, "_buf") or out
+  if _simd_lib then _simd_lib.luthon_simd_sin_f64(out_buf, x_buf, n)
+  else for i=0, n-1 do out_buf[i] = math.sin(x_buf[i]) end end
+end
+_simd_mod.vec_cos = function(n, x, out)
+  local x_buf = rawget(x, "_buf") or x
+  local out_buf = rawget(out, "_buf") or out
+  if _simd_lib then _simd_lib.luthon_simd_cos_f64(out_buf, x_buf, n)
+  else for i=0, n-1 do out_buf[i] = math.cos(x_buf[i]) end end
+end
+_simd_mod.vec_exp = function(n, x, out)
+  local x_buf = rawget(x, "_buf") or x
+  local out_buf = rawget(out, "_buf") or out
+  if _simd_lib then _simd_lib.luthon_simd_exp_f64(out_buf, x_buf, n)
+  else for i=0, n-1 do out_buf[i] = math.exp(x_buf[i]) end end
+end
+_simd_mod.vec_sqrt = function(n, x, out)
+  local x_buf = rawget(x, "_buf") or x
+  local out_buf = rawget(out, "_buf") or out
+  if _simd_lib then _simd_lib.luthon_simd_sqrt_f64(out_buf, x_buf, n)
+  else for i=0, n-1 do out_buf[i] = math.sqrt(x_buf[i]) end end
+end
+
+math.simd = _simd_mod
+_MODULES["math.simd"] = _simd_mod
+_G["math.simd"] = _simd_mod
+
+
+"""
+
+_STDLIB_UUID_LUA = r"""-- uuid builtin module
 uuid = {}
 local _uuid_rnd = math.random
 local function _uuid4()
@@ -7655,7 +7980,9 @@ uuid.uuid4 = _uuid4
 uuid.UUID = function(s) return tostring(s) end
 _G.uuid = uuid
 
--- socket native stdlib module
+"""
+
+_STDLIB_SOCKET_LUA = r"""-- socket native stdlib module
 local _socket_mod = {
   AF_INET = 2,
   AF_INET6 = 10,
@@ -7865,7 +8192,10 @@ setmetatable(_socket_mod, {
 _G.socket = _socket_mod
 _G._socket_mod = _socket_mod
 
--- asyncio cooperative event loop runner & task scheduler (Phase 35)
+_MODULES["socket"] = _socket_mod
+"""
+
+_STDLIB_ASYNCIO_LUA = r"""-- asyncio cooperative event loop runner & task scheduler (Phase 35)
 asyncio = {}
 
 asyncio.Future = function()
@@ -8087,7 +8417,10 @@ end
 _G.asyncio = asyncio
 
 -- =========================================================================
--- Phase 38: Native Multi-Threading & Concurrency Runtime (GIL-Free OS Threads)
+_MODULES["asyncio"] = asyncio
+"""
+
+_STDLIB_CONCURRENCY_LUA = r"""-- Phase 38: Native Multi-Threading & Concurrency Runtime (GIL-Free OS Threads)
 -- =========================================================================
 
 local _thread_lib = nil
@@ -8107,6 +8440,7 @@ local function _get_thread_lib()
       bool              luthon_threadpool_is_done(LuthonThreadPool *pool, uint64_t task_id);
       void*             luthon_threadpool_wait(LuthonThreadPool *pool, uint64_t task_id, int *out_error);
       double            luthon_threadpool_wait_number(LuthonThreadPool *pool, uint64_t task_id, int *out_error);
+      int               luthon_threadpool_result_is_number(LuthonThreadPool *pool, uint64_t task_id);
       const char*       luthon_threadpool_get_error(LuthonThreadPool *pool, uint64_t task_id);
       void              luthon_threadpool_destroy(LuthonThreadPool *pool);
 
@@ -8211,7 +8545,13 @@ function _future_mt:result(timeout)
           self._resolved = true
           error(self._error, 2)
         end
-        self._result = self._result or ptr
+        if ptr ~= nil and lib.luthon_threadpool_result_is_number
+           and lib.luthon_threadpool_result_is_number(self._pool, self._task_id) == 1 then
+          -- The worker returned a Lua number packed into the result pointer.
+          self._result = tonumber(ffi.cast("intptr_t", ptr))
+        else
+          self._result = self._result or ptr
+        end
         self._resolved = true
         return self._result
       end
@@ -8329,13 +8669,17 @@ _futures.as_completed = function(fs)
 end
 
 _futures.wait = function(fs, timeout, return_when)
+  -- CPython returns (done, not_done) sets of futures.
   local done = {}
   local not_done = {}
   for _, f in ipairs(fs) do
-    f:result(timeout)
-    table.insert(done, f)
+    pcall(function() f:result(timeout) end)
+    done[f] = true
   end
-  return setmetatable({ setmetatable(done, _set_mt), setmetatable(not_done, _set_mt) }, _tuple_mt)
+  for _, f in ipairs(fs) do
+    if not f:done() then not_done[f] = true end
+  end
+  return setmetatable({ setmetatable(done, _G._set_mt), setmetatable(not_done, _G._set_mt) }, _tuple_mt)
 end
 
 local _concurrent = {
@@ -8489,59 +8833,16 @@ _threading.current_thread = function()
   return { name = "MainThread", ident = 1 }
 end
 
--- contextlib
-contextlib = {}
-function contextlib.closing(thing)
-  return {
-    __enter__ = function(self) return thing end,
-    __exit__ = function(self) if thing and thing.close then thing:close() end end,
-  }
-end
-function contextlib.suppress(...)
-  local exceptions = {...}
-  return {
-    __enter__ = function(self) end,
-    __exit__ = function(self, exc_type)
-      if exc_type then
-        for _, e in ipairs(exceptions) do
-          if exc_type == e or (type(exc_type) == "table" and exc_type.__name__ == e) then
-            return true
-          end
-        end
-      end
-      return false
-    end
-  }
-end
-function contextlib.nullcontext(enter_result)
-  return {
-    __enter__ = function(self) return enter_result end,
-    __exit__ = function(self) end
-  }
-end
-function contextlib.contextmanager(fn)
-  return function(...)
-    local args = {...}
-    local self = {
-      _gen = nil,
-      __enter__ = function(s)
-        s._gen = fn(unpack(args))
-        if type(s._gen) == "table" and s._gen.__enter__ then
-          return s._gen:__enter__()
-        end
-        return s._gen
-      end,
-      __exit__ = function(s, ...)
-        if type(s._gen) == "table" and s._gen.__exit__ then
-          return s._gen:__exit__(...)
-        end
-      end
-    }
-    return self
-  end
-end
+_MODULES = _MODULES or {}
+_G.concurrent = _concurrent
+_G["concurrent.futures"] = _futures
+_G.threading = _threading
+_MODULES["concurrent"] = _concurrent
+_MODULES["concurrent.futures"] = _futures
+_MODULES["threading"] = _threading
+"""
 
--- urllib
+_STDLIB_URLLIB_LUA = r"""-- urllib
 urllib = {}
 local urllib_parse = {}
 function urllib_parse.quote(s, safe)
@@ -8690,7 +8991,15 @@ end
 urllib.parse = urllib_parse
 urllib.request = urllib_request
 
--- platform
+_MODULES["urllib"] = urllib
+_MODULES["urllib.parse"] = urllib.parse
+_MODULES["urllib.request"] = urllib.request
+_G["urllib"] = urllib
+_G["urllib.parse"] = urllib.parse
+_G["urllib.request"] = urllib.request
+"""
+
+_STDLIB_PLATFORM_LUA = r"""-- platform
 platform = {}
 function platform.system() return "Linux" end
 function platform.machine() return "x86_64" end
@@ -8711,7 +9020,11 @@ function platform.uname()
   return u
 end
 
--- glob
+_MODULES["platform"] = platform
+_G["platform"] = platform
+"""
+
+_STDLIB_GLOB_LUA = r"""-- glob
 glob = {}
 function glob.escape(pathname)
   return pathname:gsub("([%*%?%[])", "[%1]")
@@ -8735,7 +9048,11 @@ function glob.glob(pathname)
 end
 glob.iglob = glob.glob
 
--- warnings
+_MODULES["glob"] = glob
+_G["glob"] = glob
+"""
+
+_STDLIB_WARNINGS_LUA = r"""-- warnings
 warnings = {}
 function warnings.warn(message, category, stacklevel)
   io.stderr:write("UserWarning: " .. tostring(message) .. "\n")
@@ -8749,7 +9066,11 @@ function warnings.catch_warnings(...)
   }
 end
 
--- textwrap
+_MODULES["warnings"] = warnings
+_G["warnings"] = warnings
+"""
+
+_STDLIB_TEXTWRAP_LUA = r"""-- textwrap
 textwrap = {}
 function textwrap.dedent(text)
   text = tostring(text or "")
@@ -8856,7 +9177,11 @@ function textwrap.shorten(text, width, placeholder)
   return text:sub(1, width - #placeholder) .. placeholder
 end
 
--- gettext
+_MODULES["textwrap"] = textwrap
+_G["textwrap"] = textwrap
+"""
+
+_STDLIB_GETTEXT_LUA = r"""-- gettext
 gettext = {}
 function gettext.bindtextdomain(domain, dir) return dir or "" end
 function gettext.textdomain(domain) return domain or "" end
@@ -8872,7 +9197,11 @@ gettext.NullTranslations = NullTranslations
 function gettext.translation(...) return setmetatable({}, NullTranslations) end
 function gettext.install(...) _G._ = gettext.gettext end
 
--- locale
+_MODULES["gettext"] = gettext
+_G["gettext"] = gettext
+"""
+
+_STDLIB_LOCALE_LUA = r"""-- locale
 locale = {}
 locale.LC_ALL = 6
 locale.LC_COLLATE = 3
@@ -8885,7 +9214,11 @@ function locale.setlocale(cat, loc) return loc or "C" end
 function locale.getlocale(cat) return {"en_US", "UTF-8"} end
 function locale.getpreferredencoding(do_setlocale) return "UTF-8" end
 
--- codecs
+_MODULES["locale"] = locale
+_G["locale"] = locale
+"""
+
+_STDLIB_CODECS_LUA = r"""-- codecs
 codecs = {}
 codecs.BOM_UTF8 = "\239\187\191"
 function codecs.encode(obj, encoding, errors) return tostring(obj) end
@@ -8928,7 +9261,12 @@ function codecs.getreader(encoding)
   end
 end
 
--- numbers
+_MODULES["codecs"] = codecs
+_G["codecs"] = codecs
+"""
+
+
+_STDLIB_NUMBERS_LUA = r"""-- numbers
 numbers = {}
 local Number = {}
 Number.__name__ = "Number"
@@ -8947,153 +9285,63 @@ numbers.Real = Real
 numbers.Rational = Rational
 numbers.Integral = Integral
 
-_G.concurrent = _concurrent
-_G["concurrent.futures"] = _futures
-_G.threading = _threading
-_MODULES = _MODULES or {}
-_MODULES["concurrent"] = _concurrent
-_MODULES["concurrent.futures"] = _futures
-_MODULES["threading"] = _threading
-_MODULES["os"] = os
-_MODULES["os.path"] = os and os.path
-_MODULES["sys"] = sys
-_MODULES["time"] = time
-_MODULES["datetime"] = datetime
-_MODULES["math"] = math
-_MODULES["string"] = string
-_MODULES["types"] = types
-_MODULES["socket"] = _socket_mod
-_MODULES["hashlib"] = hashlib
-_MODULES["random"] = random
-_MODULES["dataclasses"] = dataclasses
-_MODULES["io"] = io
-_MODULES["tempfile"] = tempfile
-_MODULES["shutil"] = shutil
-_MODULES["json"] = json
-_MODULES["json.decoder"] = json.decoder
-_MODULES["base64"] = base64
-_MODULES["binascii"] = binascii
-_MODULES["re"] = re
-_MODULES["contextlib"] = contextlib
-_MODULES["urllib"] = urllib
-_MODULES["urllib.parse"] = urllib.parse
-_MODULES["urllib.request"] = urllib.request
-_MODULES["platform"] = platform
-_MODULES["glob"] = glob
-_MODULES["warnings"] = warnings
-_MODULES["textwrap"] = textwrap
-_MODULES["gettext"] = gettext
-_MODULES["locale"] = locale
-_MODULES["codecs"] = codecs
 _MODULES["numbers"] = numbers
-
-_G["tempfile"] = tempfile
-_G["shutil"] = shutil
-_G["json"] = json
-_G["json.decoder"] = json.decoder
-_G["base64"] = base64
-_G["binascii"] = binascii
-_G["re"] = re
-_G["contextlib"] = contextlib
-_G["urllib"] = urllib
-_G["urllib.parse"] = urllib.parse
-_G["urllib.request"] = urllib.request
-_G["platform"] = platform
-_G["glob"] = glob
-_G["warnings"] = warnings
-_G["textwrap"] = textwrap
-_G["gettext"] = gettext
-_G["locale"] = locale
-_G["codecs"] = codecs
 _G["numbers"] = numbers
+"""
 
--- Phase 39: math.simd runtime module
-local _simd_mod = {}
-_simd_mod.get_vector_width = function() return _simd_lib and _simd_lib.luthon_simd_get_vector_width() or 4 end
-_simd_mod.get_backend_name = function()
-  if _simd_lib and type(_simd_lib.luthon_simd_get_backend_name) == "cdata" then
-    local ffi = require("ffi")
-    return ffi.string(_simd_lib.luthon_simd_get_backend_name())
-  end
-  return "AVX2+FMA (256-bit)"
+
+
+STDLIB_TAIL_LUA = r"""-- contextlib
+contextlib = {}
+function contextlib.closing(thing)
+  return {
+    __enter__ = function(self) return thing end,
+    __exit__ = function(self) if thing and thing.close then thing:close() end end,
+  }
 end
-_simd_mod.saxpy = function(n, alpha, x, y)
-  local x_buf = rawget(x, "_buf") or x
-  local y_buf = rawget(y, "_buf") or y
-  if _simd_lib then _simd_lib.luthon_simd_saxpy(n, alpha, x_buf, y_buf)
-  else for i=0, n-1 do y_buf[i] = alpha*x_buf[i] + y_buf[i] end end
-end
-_simd_mod.daxpy = function(n, alpha, x, y)
-  local x_buf = rawget(x, "_buf") or x
-  local y_buf = rawget(y, "_buf") or y
-  if _simd_lib then _simd_lib.luthon_simd_daxpy(n, alpha, x_buf, y_buf)
-  else for i=0, n-1 do y_buf[i] = alpha*x_buf[i] + y_buf[i] end end
-end
-_simd_mod.dot = function(n, x, y)
-  local x_buf = rawget(x, "_buf") or x
-  local y_buf = rawget(y, "_buf") or y
-  if _simd_lib then return _simd_lib.luthon_simd_dot_f64(n, x_buf, y_buf) end
-  local s = 0.0
-  for i=0, n-1 do s = s + x_buf[i]*y_buf[i] end
-  return s
-end
-_simd_mod.euclidean = function(n, x, y)
-  local x_buf = rawget(x, "_buf") or x
-  local y_buf = rawget(y, "_buf") or y
-  if _simd_lib then return _simd_lib.luthon_simd_euclidean_f64(n, x_buf, y_buf) end
-  local s = 0.0
-  for i=0, n-1 do local d = x_buf[i]-y_buf[i]; s = s + d*d end
-  return math.sqrt(s)
-end
-_simd_mod.poly_eval = function(n, x, out, coeffs, deg)
-  local x_buf = rawget(x, "_buf") or x
-  local out_buf = rawget(out, "_buf") or out
-  local c_buf = rawget(coeffs, "_buf") or coeffs
-  if type(c_buf) == "table" and not rawget(coeffs, "_buf") then
-    local ffi = require("ffi")
-    local tmp = ffi.new("double[?]", #c_buf)
-    for i=1, #c_buf do tmp[i-1] = c_buf[i] end
-    c_buf = tmp
-  end
-  if _simd_lib then _simd_lib.luthon_simd_poly_eval_f64(n, x_buf, out_buf, c_buf, deg)
-  else
-    for i=0, n-1 do
-      local xi = x_buf[i]
-      local p = c_buf[deg]
-      for k=deg-1, 0, -1 do p = p * xi + c_buf[k] end
-      out_buf[i] = p
+function contextlib.suppress(...)
+  local exceptions = {...}
+  return {
+    __enter__ = function(self) end,
+    __exit__ = function(self, exc_type)
+      if exc_type then
+        for _, e in ipairs(exceptions) do
+          if exc_type == e or (type(exc_type) == "table" and exc_type.__name__ == e) then
+            return true
+          end
+        end
+      end
+      return false
     end
+  }
+end
+function contextlib.nullcontext(enter_result)
+  return {
+    __enter__ = function(self) return enter_result end,
+    __exit__ = function(self) end
+  }
+end
+function contextlib.contextmanager(fn)
+  return function(...)
+    local args = {...}
+    local self = {
+      _gen = nil,
+      __enter__ = function(s)
+        s._gen = fn(unpack(args))
+        if type(s._gen) == "table" and s._gen.__enter__ then
+          return s._gen:__enter__()
+        end
+        return s._gen
+      end,
+      __exit__ = function(s, ...)
+        if type(s._gen) == "table" and s._gen.__exit__ then
+          return s._gen:__exit__(...)
+        end
+      end
+    }
+    return self
   end
 end
-_simd_mod.vec_sin = function(n, x, out)
-  local x_buf = rawget(x, "_buf") or x
-  local out_buf = rawget(out, "_buf") or out
-  if _simd_lib then _simd_lib.luthon_simd_sin_f64(out_buf, x_buf, n)
-  else for i=0, n-1 do out_buf[i] = math.sin(x_buf[i]) end end
-end
-_simd_mod.vec_cos = function(n, x, out)
-  local x_buf = rawget(x, "_buf") or x
-  local out_buf = rawget(out, "_buf") or out
-  if _simd_lib then _simd_lib.luthon_simd_cos_f64(out_buf, x_buf, n)
-  else for i=0, n-1 do out_buf[i] = math.cos(x_buf[i]) end end
-end
-_simd_mod.vec_exp = function(n, x, out)
-  local x_buf = rawget(x, "_buf") or x
-  local out_buf = rawget(out, "_buf") or out
-  if _simd_lib then _simd_lib.luthon_simd_exp_f64(out_buf, x_buf, n)
-  else for i=0, n-1 do out_buf[i] = math.exp(x_buf[i]) end end
-end
-_simd_mod.vec_sqrt = function(n, x, out)
-  local x_buf = rawget(x, "_buf") or x
-  local out_buf = rawget(out, "_buf") or out
-  if _simd_lib then _simd_lib.luthon_simd_sqrt_f64(out_buf, x_buf, n)
-  else for i=0, n-1 do out_buf[i] = math.sqrt(x_buf[i]) end end
-end
-
-math.simd = _simd_mod
-_MODULES["math.simd"] = _simd_mod
-_G["math.simd"] = _simd_mod
-
 
 function _luthon_await(val)
   if type(val) == "table" and (val._is_task or (type(val.done) == "function" and type(val.result) == "function")) then
@@ -9147,6 +9395,62 @@ function _luthon_await(val)
 end
 
 -- Runtime import helper functions
+_MODULES["os"] = os
+_MODULES["os.path"] = os and os.path
+_MODULES["sys"] = sys
+_MODULES["time"] = time
+_MODULES["datetime"] = datetime
+_MODULES["math"] = math
+_MODULES["string"] = string
+_MODULES["types"] = types
+_MODULES["hashlib"] = hashlib
+_MODULES["random"] = random
+_MODULES["dataclasses"] = dataclasses
+_MODULES["io"] = io
+_MODULES["tempfile"] = tempfile
+_MODULES["shutil"] = shutil
+_MODULES["json"] = json
+_MODULES["json.decoder"] = json.decoder
+_MODULES["base64"] = base64
+_MODULES["binascii"] = binascii
+_MODULES["re"] = re
+
+_G["tempfile"] = tempfile
+_G["shutil"] = shutil
+_G["json"] = json
+_G["json.decoder"] = json.decoder
+_G["base64"] = base64
+_G["binascii"] = binascii
+_G["re"] = re
+
+_MODULES["contextlib"] = contextlib
+_G["contextlib"] = contextlib
+-- Lazy stdlib loader. Optional application-level runtime modules (socket,
+-- asyncio, threading/concurrent.futures, urllib, ...) are not embedded
+-- eagerly in lean preludes: generated files register the chunk sources they
+-- may need in _G._luthon_optional_sources and _luthon_import loads them on
+-- first use. Files built from the full prelude (bootstrap.lua) already have
+-- every module loaded, so the loader simply falls through there.
+function _luthon_load_optional(mod_name)
+  local sources = _G._luthon_optional_sources
+  if type(sources) ~= "table" then return nil end
+  -- Import names may differ from the chunk key (e.g. threading and
+  -- concurrent.futures both load the concurrency chunk).
+  local aliases = _G._luthon_optional_aliases
+  local key = (type(aliases) == "table" and aliases[mod_name]) or mod_name
+  local src = sources[key]
+  if type(src) ~= "string" then return nil end
+  sources[key] = nil
+  local chunk, err = load(src, "@luthon_stdlib:" .. tostring(key), "t")
+  if not chunk then
+    error("ImportError: stdlib module '" .. tostring(mod_name) .. "' failed to load: " .. tostring(err), 0)
+  end
+  local ok, res = pcall(chunk)
+  if not ok then error(res, 0) end
+  if _MODULES and type(_MODULES[mod_name]) == "table" then return _MODULES[mod_name] end
+  if type(_G[mod_name]) == "table" then return _G[mod_name] end
+  return res
+end
 local _luthon_modules_mod = nil
 local function _get_modules_mod()
   if not _luthon_modules_mod then
@@ -9183,6 +9487,10 @@ function _luthon_import(mod_name, full_name)
   end
 
   if _MODULES and type(_MODULES[mod_name]) == "table" then return _MODULES[mod_name] end
+  if _luthon_load_optional then
+    local opt = _luthon_load_optional(mod_name)
+    if opt ~= nil then return opt end
+  end
   if mod_name == "os.path" and os and os.path then return os.path end
   if type(_G[mod_name]) == "table" then return _G[mod_name] end
   local mm = _get_modules_mod()
@@ -9229,5 +9537,119 @@ function _luthon_import_from(mod_name, item_name)
   if not ok then error(m, 0) end
   local err_msg = "cannot import name '" .. tostring(item_name) .. "' from '" .. tostring(mod_name) .. "'"
   if ImportError then error(ImportError(err_msg), 0) else error("ImportError: " .. err_msg, 0) end
-end
-"""
+end"""
+
+_OPTIONAL_CHUNK_ORDER = [
+    "uuid",
+    "socket",
+    "asyncio",
+    "concurrency",
+    "urllib",
+    "platform",
+    "glob",
+    "warnings",
+    "textwrap",
+    "gettext",
+    "locale",
+    "codecs",
+    "numbers",
+]
+
+OPTIONAL_STDLIB_SOURCES = {}
+OPTIONAL_STDLIB_SOURCES["uuid"] = _STDLIB_UUID_LUA
+OPTIONAL_STDLIB_SOURCES["socket"] = _STDLIB_SOCKET_LUA
+OPTIONAL_STDLIB_SOURCES["asyncio"] = _STDLIB_ASYNCIO_LUA
+OPTIONAL_STDLIB_SOURCES["concurrency"] = _STDLIB_CONCURRENCY_LUA
+OPTIONAL_STDLIB_SOURCES["urllib"] = _STDLIB_URLLIB_LUA
+OPTIONAL_STDLIB_SOURCES["platform"] = _STDLIB_PLATFORM_LUA
+OPTIONAL_STDLIB_SOURCES["glob"] = _STDLIB_GLOB_LUA
+OPTIONAL_STDLIB_SOURCES["warnings"] = _STDLIB_WARNINGS_LUA
+OPTIONAL_STDLIB_SOURCES["textwrap"] = _STDLIB_TEXTWRAP_LUA
+OPTIONAL_STDLIB_SOURCES["gettext"] = _STDLIB_GETTEXT_LUA
+OPTIONAL_STDLIB_SOURCES["locale"] = _STDLIB_LOCALE_LUA
+OPTIONAL_STDLIB_SOURCES["codecs"] = _STDLIB_CODECS_LUA
+OPTIONAL_STDLIB_SOURCES["numbers"] = _STDLIB_NUMBERS_LUA
+
+
+# Import statement names that pull in an optional stdlib chunk.
+OPTIONAL_IMPORT_MAP = {
+    "uuid": "uuid",
+    "socket": "socket",
+    "asyncio": "asyncio",
+    "threading": "concurrency",
+    "concurrent": "concurrency",
+    "concurrent.futures": "concurrency",
+    "_thread": "concurrency",
+    "urllib": "urllib",
+    "urllib.parse": "urllib",
+    "urllib.request": "urllib",
+    "urllib.error": "urllib",
+    "platform": "platform",
+    "glob": "glob",
+    "warnings": "warnings",
+    "textwrap": "textwrap",
+    "gettext": "gettext",
+    "locale": "locale",
+    "codecs": "codecs",
+    "numbers": "numbers",
+}
+
+
+def _long_bracket_level(src: str) -> int:
+    """Pick a Lua long-bracket equals level that cannot collide with *src*."""
+    import re
+    level = 0
+    for m in re.finditer(r"]=*]", src):
+        level = max(level, len(m.group(0)) - 1)
+    return level + 1
+
+
+def build_stdlib_prelude(needed=None) -> str:
+    """Assemble the runtime prelude for a generated file.
+
+    needed=None  -> the full eager prelude (STDLIB_LUA; bootstrap.lua parity).
+    needed=<set> -> core prelude plus lazy sources for the requested optional
+    modules, registered in _G._luthon_optional_sources and loaded on first
+    import. An empty set emits only the core.
+    """
+    if needed is None:
+        return STDLIB_LUA
+    parts = [STDLIB_CORE_LUA]
+    selected = [n for n in _OPTIONAL_CHUNK_ORDER if n in needed]
+    if selected:
+        lines = ["", "_G._luthon_optional_sources = {}", "_G._luthon_optional_aliases = {}"]
+        for name in selected:
+            src = OPTIONAL_STDLIB_SOURCES[name]
+            eq = _long_bracket_level(src)
+            open_b = "[" + "=" * eq + "["
+            close_b = "]" + "=" * eq + "]"
+            lines.append(f'_G._luthon_optional_sources["{name}"] = {open_b}{src}{close_b}')
+        for import_name, chunk_name in OPTIONAL_IMPORT_MAP.items():
+            if chunk_name in needed:
+                lines.append(f'_G._luthon_optional_aliases["{import_name}"] = "{chunk_name}"')
+        parts.append("\n".join(lines) + "\n")
+    parts.append(STDLIB_TAIL_LUA)
+    return "".join(parts)
+
+
+def collect_optional_imports(tree) -> set:
+    """Collect optional stdlib chunk names referenced by import statements."""
+    import ast
+    needed = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                chunk = OPTIONAL_IMPORT_MAP.get(alias.name)
+                if chunk:
+                    needed.add(chunk)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                continue
+            if node.module:
+                chunk = OPTIONAL_IMPORT_MAP.get(node.module)
+                if chunk:
+                    needed.add(chunk)
+    return needed
+
+
+STDLIB_LUA = STDLIB_CORE_LUA + "".join(OPTIONAL_STDLIB_SOURCES[n] for n in _OPTIONAL_CHUNK_ORDER) + STDLIB_TAIL_LUA

@@ -15,6 +15,20 @@ from typing import Dict, List, Optional, Tuple, Union
 from .cli import compile_file
 from .stdlib import STDLIB_LUA
 
+_PRELUDE_END_MARKER = "-- __LUTHON_PRELUDE_END__"
+
+
+def _prelude_line_count(lua_file) -> int:
+    """Locate the runtime-prelude/user-code boundary in a generated Lua file."""
+    try:
+        with open(lua_file, encoding="utf-8", errors="replace") as f:
+            for i, line in enumerate(f, 1):
+                if line.rstrip("\n") == _PRELUDE_END_MARKER:
+                    return i
+    except OSError:
+        pass
+    return len(STDLIB_LUA.splitlines())
+
 
 @dataclass
 class BenchmarkResult:
@@ -673,8 +687,8 @@ def run_luajit_profile(work_dir: Path, name: str) -> None:
                 generated_line = int(line_text)
             else:
                 continue
-            if generated_line <= len(STDLIB_LUA.splitlines()):
-                print("  runtime source: src/luthon/stdlib.py:" + str(generated_line + 2))
+            if generated_line <= _prelude_line_count(lua_file):
+                print("  runtime source: luthon stdlib prelude (generated Lua line " + str(generated_line) + ")")
             else:
                 print("  benchmark source: " + str(lua_file.with_suffix(".py")) + " (generated Lua line " + str(generated_line) + ")")
     if len(aborts or trace_events) > 80:

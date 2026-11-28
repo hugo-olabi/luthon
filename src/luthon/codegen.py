@@ -1,3 +1,15 @@
+def _is_mt_type(val, mt_name, flag):
+    """Emit a Lua predicate that checks whether *val* has the container metatable.
+
+    Accepts either a local metatable binding, the ``_G`` fallback, or the
+    ``__flag__`` marker (set by every Luthon container metatable).
+    """
+    return (
+        f"(getmetatable({val}) == {mt_name} or getmetatable({val}) == _G.{mt_name} "
+        f"or (getmetatable({val}) and getmetatable({val}).{flag}))"
+    )
+
+
 def _op(op):
     return {"add": "+", "sub": "-", "mul": "*", "div": "/", "mod": "%", "pow": "^", "concat": ".."}.get(op, op)
 
@@ -8,7 +20,7 @@ def _lua_repr(v):
     if v is False:
         return "false"
     if v is None:
-        return "nil"
+        return "_G._luthon_none"
     if isinstance(v, float):
         # repr(inf) -> "inf" is not a Lua literal (it is an undefined global),
         # so emit expressions that evaluate to the special values.
@@ -91,7 +103,9 @@ def _emit(ins):
         if ins.args[0] == "neg":
             return ins.result + " = -" + ins.args[1]
         elif ins.args[0] == "not":
-            return ins.result + " = not " + ins.args[1]
+            # Python not: route through _luthon_truthy (0, "" and the None
+            # sentinel-table are truthy to raw Lua).
+            return ins.result + " = (not _luthon_truthy(" + ins.args[1] + "))"
         elif ins.args[0] in ("inv", "invert"):
             return ins.result + " = bit.bnot(" + ins.args[1] + ")"
         return ins.result + " = " + ins.args[1]
@@ -128,7 +142,10 @@ def _emit(ins):
             return "if (#" + ins.args[0] + " > 0) then goto " + ins.args[1] + " else goto " + ins.args[2] + " end"
         return "if _luthon_truthy(" + ins.args[0] + ") then goto " + ins.args[1] + " else goto " + ins.args[2] + " end"
     if o == "BRANCH_NONE":
-        return "if " + ins.args[0] + " == nil or " + ins.args[0] + " == _G.None then goto " + ins.args[1] + " end"
+        # nil is the sole iterator-exhaustion marker: every __next__ in the
+        # prelude returns nil at end of iteration.  The None sentinel is a
+        # legitimate element and must not terminate a loop.
+        return "if " + ins.args[0] + " == nil then goto " + ins.args[1] + " end"
     if o == "BRANCH_TRUE":
         flag = ins.args[2] if len(ins.args) >= 3 else None
         if flag == "bool":
@@ -179,7 +196,7 @@ def _emit(ins):
                 l_expr = str(l_int + 1)
             except (ValueError, TypeError):
                 l_expr = f"({lower} + 1)"
-        return f"{ins.result} = (string.byte({s}, {l_expr}) {mapped_op} {ord_c})"
+        return f"{ins.result} = (_luthon_byte_at({s}, {l_expr}) {mapped_op} {ord_c})"
     if o == "BYTE_SUBSCR":
         tbl = ins.args[0]
         s = ins.args[1]
@@ -192,7 +209,7 @@ def _emit(ins):
                 l_expr = str(l_int + 1)
             except (ValueError, TypeError):
                 l_expr = f"({lower} + 1)"
-        return f"{ins.result} = _{tbl}_bytes[(string.byte({s}, {l_expr}) or 0)]"
+        return f"{ins.result} = _{tbl}_bytes[(_luthon_byte_at({s}, {l_expr}) or 0)]"
     if o == "IS_INSTANCE":
         val = str(ins.args[0])
         cls = str(ins.args[1]).lower()
@@ -200,21 +217,29 @@ def _emit(ins):
             return f"{ins.result} = (type({val}) == 'number' or type({val}) == 'boolean')"
         elif cls == "float":
             return f"{ins.result} = (type({val}) == 'number')"
-        elif cls in ("str", "bytes", "string"):
+        elif cls in ("str", "string"):
             return f"{ins.result} = (type({val}) == 'string')"
+        elif cls == "bytes":
+            return f"{ins.result} = (type({val}) == 'table' and {_is_mt_type(val, '_bytes_mt', '__bytes__')})"
         elif cls in ("bool", "boolean"):
             return f"{ins.result} = (type({val}) == 'boolean')"
         elif cls == "list":
-            return f"{ins.result} = (type({val}) == 'table' and (getmetatable({val}) == _list_mt or getmetatable({val}) == _G._list_mt or (getmetatable({val}) and getmetatable({val}).__list__)))"
+            return f"{ins.result} = (type({val}) == 'table' and {_is_mt_type(val, '_list_mt', '__list__')})"
         elif cls == "dict":
-            return f"{ins.result} = (type({val}) == 'table' and (getmetatable({val}) == _dict_mt or getmetatable({val}) == _G._dict_mt or (getmetatable({val}) and getmetatable({val}).__dict__)))"
+            return f"{ins.result} = (type({val}) == 'table' and {_is_mt_type(val, '_dict_mt', '__dict__')})"
         elif cls == "tuple":
-            return f"{ins.result} = (type({val}) == 'table' and (getmetatable({val}) == _tuple_mt or getmetatable({val}) == _G._tuple_mt or (getmetatable({val}) and getmetatable({val}).__tuple__)))"
+            return f"{ins.result} = (type({val}) == 'table' and {_is_mt_type(val, '_tuple_mt', '__tuple__')})"
         else:
             return f"{ins.result} = isinstance({val}, {cls})"
     if o == "POPULATE_BYTE_DISPATCH":
         tbl = str(ins.args[0])
-        return f"for _k, _v in pairs({tbl} or {{}}) do if type(_k) == 'string' and #_k == 1 then _{tbl}_bytes[string.byte(_k)] = _v end end; _G._{tbl}_bytes = _{tbl}_bytes"
+        # Keys may be 1-char strings or bytes values (normalized to "\x01b" .. c
+        # by the dict key path).
+        return (f"for _k, _v in pairs({tbl} or {{}}) do "
+                f"local _kb = nil; "
+                f"if type(_k) == 'string' and #_k == 1 then _kb = _k end; "
+                f"if type(_k) == 'string' and #_k == 2 and string.byte(_k, 1) == 1 and string.byte(_k, 2) == 98 then _kb = string.char(string.byte(_k, 2)) end; "
+                f"if _kb then _{tbl}_bytes[string.byte(_kb)] = _v end end; _G._{tbl}_bytes = _{tbl}_bytes")
     if o == "CALL":
         args = ", ".join(str(a) for a in ins.args[1:])
         if ins.result:
@@ -297,7 +322,10 @@ end"""
         return ins.result + " = " + ins.args[0]
     if o == "MAKE_LIST":
         if ins.args:
-            return ins.result + " = setmetatable({" + ", ".join(str(a) for a in ins.args) + "}, _list_mt)"
+            # Normalize nil elements (e.g. an implicit-return call result) to
+            # the None sentinel so Lua table holes cannot truncate lists.
+            elems = [f"({a} == nil and _G._luthon_none or {a})" for a in ins.args]
+            return ins.result + " = setmetatable({" + ", ".join(elems) + "}, _list_mt)"
         return ins.result + " = setmetatable({}, _list_mt)"
     if o == "MAKE_TABLE":
         return ins.result + " = {}"
@@ -315,15 +343,31 @@ end"""
         return ins.result + " = setmetatable({" + ", ".join(pairs) + "}, _dict_mt)"
     if o == "MAKE_TUPLE":
         if ins.args:
-            return ins.result + " = setmetatable({" + ", ".join(str(a) for a in ins.args) + "}, _tuple_mt)"
+            elems = [f"({a} == nil and _G._luthon_none or {a})" for a in ins.args]
+            return ins.result + " = setmetatable({" + ", ".join(elems) + "}, _tuple_mt)"
         return ins.result + " = setmetatable({}, _tuple_mt)"
     if o == "MAKE_2TUPLE":
         a, b = ins.args[0], ins.args[1]
         return f"_luthon_ret2[1] = {a}; _luthon_ret2[2] = {b}; {ins.result} = _luthon_ret2"
     if o == "MAKE_SET":
-        return ins.result + " = {}"
+        return ins.result + " = setmetatable({}, _set_mt)"
+    if o == "MAKE_BYTES":
+        v = ins.args[0]
+        res = ['"']
+        for b in v:
+            if b == 34:
+                res.append('\\"')
+            elif b == 92:
+                res.append('\\\\')
+            elif 32 <= b < 127:
+                res.append(chr(b))
+            else:
+                res.append(f"\\{b:03d}")
+        res.append('"')
+        return ins.result + " = setmetatable({" + "".join(res) + "}, _bytes_mt)"
     if o == "SET_ADD":
-        return ins.args[0] + "[#" + ins.args[0] + "+1] = " + ins.args[1]
+        # Sets are key-style tables (member -> true), matching the set() builtin.
+        return ins.args[0] + "[(" + ins.args[1] + " == nil and _G._luthon_none or " + ins.args[1] + ")] = true"
     if o == "DICT_SET":
         is_raw_key = len(ins.args) > 3 and ins.args[3] == "raw_key"
         k_expr = ins.args[1] if is_raw_key else f"({ins.args[1]} == nil and _G._luthon_none or {ins.args[1]})"
@@ -386,7 +430,7 @@ end"""
     if o == "LIST_REPEAT":
         return ins.result + " = list_repeat(" + ins.args[0] + ", " + ins.args[1] + ")"
     if o == "LIST_APPEND":
-        return ins.args[0] + "[#" + ins.args[0] + "+1] = " + ins.args[1]
+        return ins.args[0] + "[#" + ins.args[0] + "+1] = (" + ins.args[1] + " == nil and _G._luthon_none or " + ins.args[1] + ")"
     if o == "LIST_EXTEND":
         obj, seq = ins.args[0], ins.args[1]
         return f"for _i = 1, #{seq} do {obj}[#{obj} + 1] = {seq}[_i] end"
@@ -422,6 +466,8 @@ end"""
         return f"{ins.result} = string.sub({s}, {l_expr}{u_expr})"
     if o == "STR_JOIN":
         sep, seq = ins.args[0], ins.args[1]
+        # Only reached when the separator is a proven string constant;
+        # bytes separators stay on _luthon_fast_join.
         return f"{ins.result} = table.concat({seq}, {sep})"
     if o == "DICT_COUNTER_INC":
         d_name, k_name, step_val = ins.args[0], ins.args[1], ins.args[2]

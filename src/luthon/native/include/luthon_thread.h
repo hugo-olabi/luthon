@@ -63,6 +63,7 @@ EXPORT uint64_t          luthon_threadpool_submit_bytecode(LuthonThreadPool *poo
 EXPORT bool              luthon_threadpool_is_done(LuthonThreadPool *pool, uint64_t task_id);
 EXPORT void*             luthon_threadpool_wait(LuthonThreadPool *pool, uint64_t task_id, int *out_error);
 EXPORT double            luthon_threadpool_wait_number(LuthonThreadPool *pool, uint64_t task_id, int *out_error);
+EXPORT int               luthon_threadpool_result_is_number(LuthonThreadPool *pool, uint64_t task_id);
 EXPORT const char*       luthon_threadpool_get_error(LuthonThreadPool *pool, uint64_t task_id);
 EXPORT void              luthon_threadpool_destroy(LuthonThreadPool *pool);
 

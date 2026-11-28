@@ -1453,7 +1453,17 @@ function IRLowerer:_lower_expr_impl(node)
     elseif v == false then
       self:_emit("CONST", {false}, res)
     elseif v == nil then
-      self:_emit("CONST", {nil}, res)
+      if node.is_none == true then
+        -- Distinguishable None marker (args[3]) from a plain nil constant.
+        self:_emit("CONST", {nil, nil, true}, res)
+      else
+        self:_emit("CONST", {nil}, res)
+      end
+    elseif node.is_bytes == true then
+      -- Bytes literal: lower to the _bytes_mt representation (slot 1 = raw
+      -- string), not a bare Lua string.  The token value is the quoted
+      -- source text; escape decoding happens at emission.
+      self:_emit("MAKE_BYTES", {v}, res)
     else
       self:_emit("CONST", {v, node.is_raw == true}, res)
     end
@@ -1504,7 +1514,7 @@ function IRLowerer:_lower_expr_impl(node)
       return res
     elseif node.id == "None" then
       local res = self:_new_tmp()
-      self:_emit("CONST", {nil}, res)
+      self:_emit("CONST", {nil, nil, true}, res)
       return res
     end
     local safe_name = _safe_var(node.id)
@@ -1646,15 +1656,23 @@ function IRLowerer:_lower_expr_impl(node)
               self:_emit("CONST", {not is_in}, res)
               return res
             end
-            local const_vals = {l}
+            -- Tuples containing None must not unroll: the sentinel needs
+            -- _luthon_cmp/== via the general path, not raw Lua nil matching.
+            local has_none = false
             for _, elt in ipairs(comp.elts) do
-              local v = elt.value
-              if type(v) == "string" then v = _unquote(v) end
-              table.insert(const_vals, v)
+              if elt._type == "Constant" and elt.is_none == true then has_none = true end
             end
-            local op_name = is_in and "IN_UNROLL" or "NOT_IN_UNROLL"
-            self:_emit(op_name, const_vals, res)
-            return res
+            if not has_none then
+              local const_vals = {l}
+              for _, elt in ipairs(comp.elts) do
+                local v = elt.value
+                if type(v) == "string" then v = _unquote(v) end
+                table.insert(const_vals, v)
+              end
+              local op_name = is_in and "IN_UNROLL" or "NOT_IN_UNROLL"
+              self:_emit(op_name, const_vals, res)
+              return res
+            end
           end
         end
       end
@@ -1729,7 +1747,8 @@ function IRLowerer:_lower_expr_impl(node)
         self:_emit("LIST_APPEND", {obj, elt_tmp})
       end
       local res = self:_new_tmp()
-      self:_emit("CONST", {nil}, res)
+      -- list.append(...)/extend(...) evaluate to None.
+      self:_emit("CONST", {nil, nil, true}, res)
       return res
     end
 
@@ -1747,7 +1766,12 @@ function IRLowerer:_lower_expr_impl(node)
     if node.func and node.func._type == "Attribute" and (node.func.attr == "encode" or node.func.attr == "decode")
        and ((not node.args or #node.args == 0) or (enc_val and (enc_val == "utf8" or enc_val == "utf-8" or enc_val == "ascii" or enc_val == "latin1" or enc_val == "latin-1")))
        and (not node.keywords or #node.keywords == 0) then
-      return self:lower_expr(node.func.value)
+      -- str.encode yields real bytes; bytes.decode yields str.
+      local helper = (node.func.attr == "encode") and "_luthon_str_encode" or "_luthon_str_decode"
+      local obj = self:lower_expr(node.func.value)
+      local res = self:_new_tmp()
+      self:_emit("CALL", {helper, obj}, res)
+      return res
     end
 
     if node.func and node.func._type == "Attribute" and node.func.attr == "join"
@@ -2136,7 +2160,8 @@ function IRLowerer:_lower_expr_impl(node)
     self:_emit("JUMP", {loop_lbl})
     self._cur_block = self:_new_block(end_lbl)
     local res = self:_new_tmp()
-    self:_emit("CONST", {nil}, res)
+    -- yield-from's loop result is None when the sub-generator returns nil.
+    self:_emit("CONST", {nil, nil, true}, res)
     return res
   else
     -- fallback

@@ -476,6 +476,13 @@ uint64_t luthon_threadpool_submit_lua(LuthonThreadPool *pool, const char *code, 
     return task->id;
 }
 
+int luthon_threadpool_result_is_number(LuthonThreadPool *pool, uint64_t task_id) {
+    if (!pool) return 0;
+    TaskRecord *task = find_task(pool, task_id);
+    if (!task) return 0;
+    return task->is_num_result;
+}
+
 bool luthon_threadpool_is_done(LuthonThreadPool *pool, uint64_t task_id) {
     if (!pool) return false;
     TaskRecord *task = find_task(pool, task_id);

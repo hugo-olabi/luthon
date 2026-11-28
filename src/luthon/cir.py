@@ -84,10 +84,30 @@ INT_TYPE = CIRType("int")
 FLOAT_TYPE = CIRType("float")
 BOOL_TYPE = CIRType("bool")
 STR_TYPE = CIRType("str")
+BYTES_TYPE = CIRType("bytes")
 ANY_TYPE = CIRType("any")
 BOTTOM_TYPE = CIRType("bottom")  # Unknown / unassigned
 
-PRIMITIVE_TYPES = {INT_TYPE, FLOAT_TYPE, BOOL_TYPE, STR_TYPE}
+PRIMITIVE_TYPES = {INT_TYPE, FLOAT_TYPE, BOOL_TYPE, STR_TYPE, BYTES_TYPE}
+
+
+# Builtin call names that specialize to direct PATH_* runtime opcodes.
+# Maps callee name -> (opcode, return CIRType). Single-argument calls record
+# the argument in the diary; PATH_JOIN takes every argument.
+_PATH_CALL_OPS = {
+    "os.path.exists": ("PATH_EXISTS", BOOL_TYPE),
+    "path.exists": ("PATH_EXISTS", BOOL_TYPE),
+    "os.path.isdir": ("PATH_ISDIR", BOOL_TYPE),
+    "path.isdir": ("PATH_ISDIR", BOOL_TYPE),
+    "os.path.basename": ("PATH_BASENAME", STR_TYPE),
+    "path.basename": ("PATH_BASENAME", STR_TYPE),
+    "os.path.dirname": ("PATH_DIRNAME", STR_TYPE),
+    "path.dirname": ("PATH_DIRNAME", STR_TYPE),
+    "os.path.getsize": ("PATH_GETSIZE", INT_TYPE),
+    "path.getsize": ("PATH_GETSIZE", INT_TYPE),
+    "os.path.join": ("PATH_JOIN", STR_TYPE),
+    "path.join": ("PATH_JOIN", STR_TYPE),
+}
 
 
 def parse_type_annotation(node: Any) -> CIRType:
@@ -105,6 +125,8 @@ def parse_type_annotation(node: Any) -> CIRType:
             return BOOL_TYPE
         if name in ("str", "string"):
             return STR_TYPE
+        if name == "bytes":
+            return BYTES_TYPE
         if name == "list":
             return ListType(ANY_TYPE)
         if name == "dict":
@@ -392,6 +414,9 @@ class TypeInferrer:
                 return {STR_TYPE}
             return {ANY_TYPE}
 
+        elif op == "MAKE_BYTES":
+            return {BYTES_TYPE}
+
         elif op == "LOAD":
             var_name = ins.args[0] if ins.args else ""
             if var_name in self.type_env:
@@ -665,6 +690,9 @@ def normalize_to_typed_cir(fn: Function, type_map: Dict[str, CIRType]) -> bool:
                 load_sources[str(ins.result)] = str(ins.args[0])
             elif ins.op == "CONST" and ins.args and ins.result:
                 const_sources[str(ins.result)] = ins.args[0]
+            elif ins.op == "MAKE_BYTES" and ins.args and ins.result:
+                # Bytes literals are first-class constants (raw bytes payload).
+                const_sources[str(ins.result)] = ins.args[0]
             elif ins.op == "GET_ATTR" and len(ins.args) >= 2 and ins.result:
                 attr_sources[str(ins.result)] = (str(ins.args[0]), str(ins.args[1]))
             elif ins.op in ("BINOP", "BINOP_DIRECT") and ins.result and len(ins.args) >= 3:
@@ -900,7 +928,10 @@ def normalize_to_typed_cir(fn: Function, type_map: Dict[str, CIRType]) -> bool:
                         changed = True
                         if diary:
                             diary.record_decision(fn.name, "COMPARISON", cmpop, "direct_cmp", is_native=True, reason=f"Operands {left_arg} ({lt}) and {right_arg} ({rt}) are comparable scalar types", line=ins.src_line, col=ins.src_col)
-                    elif lt == STR_TYPE and rt == STR_TYPE and cmpop in ("eq", "ne", "==", "~=", "!="):
+                    elif ((lt == STR_TYPE and rt == STR_TYPE) or (lt == BYTES_TYPE and rt == BYTES_TYPE)) and cmpop in ("eq", "ne", "==", "~=", "!="):
+                        # Raw Lua ==/~= on bytes tables dispatches to the bytes
+                        # __eq (content comparison); bytes vs str is false,
+                        # matching CPython.
                         ins.op = "CMP_DIRECT"
                         changed = True
                         if diary:
@@ -978,7 +1009,7 @@ def normalize_to_typed_cir(fn: Function, type_map: Dict[str, CIRType]) -> bool:
                     changed = True
                     if diary:
                         diary.record_decision(fn.name, "SUBSCRIPT", f"{cont_arg}[{idx_arg}]", "subscr_fast_key", is_native=True, reason=f"Container {cont_arg} is DictType; direct key lookup", line=ins.src_line, col=ins.src_col)
-                elif (isinstance(idx_arg, str) and (idx_arg.startswith('"') or idx_arg.startswith("'")) or it == STR_TYPE) and not isinstance(cont_t, (ListType, TupleType, BytesType)):
+                elif (isinstance(idx_arg, str) and (idx_arg.startswith('"') or idx_arg.startswith("'")) or it == STR_TYPE) and not isinstance(cont_t, (ListType, TupleType, BYTES_TYPE)):
                     ins.op = "SUBSCR_FAST_KEY"
                     changed = True
                     if diary:
@@ -1014,7 +1045,7 @@ def normalize_to_typed_cir(fn: Function, type_map: Dict[str, CIRType]) -> bool:
                     changed = True
                     if diary:
                         diary.record_decision(fn.name, "MUTATION", f"{cont_arg}[{idx_arg}] = ...", "dict_set", is_native=True, reason=f"Container {cont_arg} is DictType; direct dict key assignment", line=ins.src_line, col=ins.src_col)
-                elif (isinstance(idx_arg, str) and (idx_arg.startswith('"') or idx_arg.startswith("'")) or it == STR_TYPE) and not isinstance(cont_t, (ListType, TupleType, BytesType)):
+                elif (isinstance(idx_arg, str) and (idx_arg.startswith('"') or idx_arg.startswith("'")) or it == STR_TYPE) and not isinstance(cont_t, (ListType, TupleType, BYTES_TYPE)):
                     ins.op = "STORE_SUBSCR_FAST_KEY"
                     changed = True
                     if diary:
@@ -1099,7 +1130,11 @@ def normalize_to_typed_cir(fn: Function, type_map: Dict[str, CIRType]) -> bool:
                 elif ins.args[0] == "_luthon_fast_join" and len(ins.args) >= 3:
                     sep, seq = ins.args[1], ins.args[2]
                     seq_t = type_map.get(str(seq), ANY_TYPE)
-                    if isinstance(seq_t, (ListType, TupleType)):
+                    sep_const = const_sources.get(str(sep)) if isinstance(sep, str) else None
+                    # Only specialize to raw table.concat when the separator
+                    # is a proven string constant; bytes separators must go
+                    # through _luthon_fast_join (bytes.join semantics).
+                    if isinstance(seq_t, (ListType, TupleType)) and isinstance(sep_const, str):
                         ins.op = "STR_JOIN"
                         ins.args = [sep, seq]
                         if ins.result:
@@ -1157,42 +1192,17 @@ def normalize_to_typed_cir(fn: Function, type_map: Dict[str, CIRType]) -> bool:
                                 line=ins.src_line,
                                 col=ins.src_col,
                             )
-                elif cname in ("os.path.exists", "path.exists") and len(ins.args) >= 2:
-                    ins.op = "PATH_EXISTS"
-                    ins.args = [ins.args[1]]
+                elif cname in _PATH_CALL_OPS and len(ins.args) >= 2:
+                    ins.op = _PATH_CALL_OPS[cname][0]
+                    if ins.op == "PATH_JOIN":
+                        op_str = f"os.path.join({', '.join(str(a) for a in ins.args[1:])})"
+                        ins.args = ins.args[1:]
+                    else:
+                        op_str = f"os.path.{cname.split('.')[-1]}({ins.args[1]})"
+                        ins.args = [ins.args[1]]
                     changed = True
                     if diary:
-                        diary.record_decision(fn.name, "PATH_OP", f"os.path.exists({ins.args[0]})", "luthon_path_exists", is_native=True, reason="Direct C runtime binding for os.path.exists", line=ins.src_line, col=ins.src_col)
-                elif cname in ("os.path.isdir", "path.isdir") and len(ins.args) >= 2:
-                    ins.op = "PATH_ISDIR"
-                    ins.args = [ins.args[1]]
-                    changed = True
-                    if diary:
-                        diary.record_decision(fn.name, "PATH_OP", f"os.path.isdir({ins.args[0]})", "luthon_path_isdir", is_native=True, reason="Direct C runtime binding for os.path.isdir", line=ins.src_line, col=ins.src_col)
-                elif cname in ("os.path.basename", "path.basename") and len(ins.args) >= 2:
-                    ins.op = "PATH_BASENAME"
-                    ins.args = [ins.args[1]]
-                    changed = True
-                    if diary:
-                        diary.record_decision(fn.name, "PATH_OP", f"os.path.basename({ins.args[0]})", "luthon_path_basename", is_native=True, reason="Direct C runtime binding for os.path.basename", line=ins.src_line, col=ins.src_col)
-                elif cname in ("os.path.dirname", "path.dirname") and len(ins.args) >= 2:
-                    ins.op = "PATH_DIRNAME"
-                    ins.args = [ins.args[1]]
-                    changed = True
-                    if diary:
-                        diary.record_decision(fn.name, "PATH_OP", f"os.path.dirname({ins.args[0]})", "luthon_path_dirname", is_native=True, reason="Direct C runtime binding for os.path.dirname", line=ins.src_line, col=ins.src_col)
-                elif cname in ("os.path.getsize", "path.getsize") and len(ins.args) >= 2:
-                    ins.op = "PATH_GETSIZE"
-                    ins.args = [ins.args[1]]
-                    changed = True
-                    if diary:
-                        diary.record_decision(fn.name, "PATH_OP", f"os.path.getsize({ins.args[0]})", "luthon_path_getsize", is_native=True, reason="Direct C runtime binding for os.path.getsize", line=ins.src_line, col=ins.src_col)
-                elif cname in ("os.path.join", "path.join") and len(ins.args) >= 2:
-                    ins.op = "PATH_JOIN"
-                    ins.args = ins.args[1:]
-                    changed = True
-                    if diary:
-                        diary.record_decision(fn.name, "PATH_OP", f"os.path.join({', '.join(str(a) for a in ins.args)})", "luthon_path_join", is_native=True, reason="Direct C runtime binding for os.path.join", line=ins.src_line, col=ins.src_col)
+                        diary.record_decision(fn.name, "PATH_OP", op_str, f"luthon_{ins.op.lower()}", is_native=True, reason=f"Direct C runtime binding for {op_str.split('(')[0]}", line=ins.src_line, col=ins.src_col)
                 elif (ins.args[0] == "_luthon_fast_append" and len(ins.args) >= 3) or (
                     str(ins.args[0]) in attr_sources and attr_sources[str(ins.args[0])][1] == "append" and len(ins.args) >= 2
                 ):
@@ -2036,6 +2046,9 @@ def optimize_cir(module: Module, dump_vectorization: bool = False) -> Module:
             for ins in b.instrs:
                 if ins.op == "CONST" and ins.result and ins.args:
                     entry_consts[str(ins.result)] = ins.args[0]
+                elif ins.op == "MAKE_BYTES" and ins.result and ins.args:
+                    # Bytes literals are first-class constants.
+                    entry_consts[str(ins.result)] = ins.args[0]
                 elif ins.op == "STORE" and len(ins.args) >= 2:
                     var_name = str(ins.args[0])
                     val_id = str(ins.args[1])
@@ -2070,6 +2083,8 @@ def optimize_cir(module: Module, dump_vectorization: bool = False) -> Module:
                 if ins.op == "LOAD" and ins.result and ins.args:
                     load_srcs[str(ins.result)] = str(ins.args[0])
                 elif ins.op == "CONST" and ins.result and ins.args:
+                    const_srcs[str(ins.result)] = ins.args[0]
+                elif ins.op == "MAKE_BYTES" and ins.result and ins.args:
                     const_srcs[str(ins.result)] = ins.args[0]
                 elif ins.op in ("STORE_SUBSCR", "SET_ITEM") and len(ins.args) >= 3:
                     tbl = load_srcs.get(str(ins.args[0]), str(ins.args[0]))

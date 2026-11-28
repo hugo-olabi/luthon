@@ -17,6 +17,8 @@ def add(a, b):
 """
     lua = transpile(src)
     assert "function add(a, b)" in lua
-    assert "if a > b then" in lua
+    # Conditions route through _luthon_truthy (Python truthiness for 0, "",
+    # None, empty containers).
+    assert "if _luthon_truthy(a > b) then" in lua
     assert "return a" in lua
     assert "end" in lua

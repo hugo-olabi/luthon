@@ -324,16 +324,18 @@ function Lexer:tokenize()
     -- String literal prefixes: b, B, r, R, u, U, rb, br, etc.
     elseif ((c == "b" or c == "B" or c == "r" or c == "R" or c == "u" or c == "U") and (self:peek(1) == '"' or self:peek(1) == "'")) then
       local is_raw = (c == "r" or c == "R")
+      local is_bytes = (c == "b" or c == "B")
       self:advance()
       local str = self:read_string()
-      table.insert(self.tokens, {type = TT.STRING, value = str, is_raw = is_raw, line = self.line, col = self.col})
+      table.insert(self.tokens, {type = TT.STRING, value = str, is_raw = is_raw, is_bytes = is_bytes, line = self.line, col = self.col})
     elseif ((c == "r" or c == "R" or c == "b" or c == "B") and (self:peek(1) == "b" or self:peek(1) == "B" or self:peek(1) == "r" or self:peek(1) == "R") and (self:peek(2) == '"' or self:peek(2) == "'")) then
       local p1 = c
       local p2 = self:peek(1)
       local is_raw = (p1 == "r" or p1 == "R" or p2 == "r" or p2 == "R")
+      local is_bytes = (p1 == "b" or p1 == "B" or p2 == "b" or p2 == "B")
       self:advance(2)
       local str = self:read_string()
-      table.insert(self.tokens, {type = TT.STRING, value = str, is_raw = is_raw, line = self.line, col = self.col})
+      table.insert(self.tokens, {type = TT.STRING, value = str, is_raw = is_raw, is_bytes = is_bytes, line = self.line, col = self.col})
     elseif c:match("[%w_]") then
       local word = self:read_ident()
       table.insert(self.tokens, {type = TT.NAME, value = word, line = self.line, col = self.col})
@@ -1456,8 +1458,9 @@ function Parser:atom()
     return node(NT.Constant, {value = tonumber(v), lineno = tok.line, col_offset = tok.col})
   elseif t == TT.STRING then
     local is_raw = tok.is_raw == true
+    local is_bytes = tok.is_bytes == true
     self:advance()
-    local result = node(NT.Constant, {value = v, is_raw = is_raw, lineno = tok.line, col_offset = tok.col})
+    local result = node(NT.Constant, {value = v, is_raw = is_raw, is_bytes = is_bytes, lineno = tok.line, col_offset = tok.col})
     -- Handle implicit string concatenation: "hello" "world" or "hello" f"world"
     while true do
       local next_tok = self:peek()
@@ -1490,7 +1493,9 @@ function Parser:atom()
       return node(NT.Constant, {value = false, lineno = tok.line, col_offset = tok.col})
     elseif v == "None" then
       self:advance()
-      return node(NT.Constant, {value = nil, lineno = tok.line, col_offset = tok.col})
+      -- Explicit is_none flag: distinguishes the None constant from a
+      -- plain nil value node.
+      return node(NT.Constant, {value = nil, is_none = true, lineno = tok.line, col_offset = tok.col})
     elseif v == "yield" then
       self:advance()
       if self:match(TT.NAME, "from") then

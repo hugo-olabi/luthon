@@ -29,7 +29,7 @@ BUILTINS = {"abs","all","any","bool","dict","enumerate","float","int","len","lis
 FUTURE_FEATURES = {
     "annotations", "division", "absolute_import", "print_function",
     "unicode_literals", "generator_stop", "nested_scopes",
-    "with_statement", "generators", "generator_stop",
+    "with_statement", "generators",
 }
 
 

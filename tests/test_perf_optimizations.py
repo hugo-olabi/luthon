@@ -357,9 +357,11 @@ print(f"B32:{b32}")
     out = _run_lua(code)
     assert "B32:NBSWY3DPEB3W64TMMQ======" in out
     lua = transpile_ir(code, optimize=True)
-    # Check that .decode is folded and not dispatched dynamically in module entry
+    # Check that .decode lowers to the direct decode helper (real bytes
+    # values) and is not dispatched dynamically in module entry.
     entry = lua.split("local function _luthon_module_entry")[1]
-    assert "decode" not in entry
+    assert "_luthon_str_decode" in entry
+    assert "base64.b32decode" not in entry.split("_luthon_str_decode")[0]
 
 
 def test_decision_diary_generation(tmp_path):
@@ -847,7 +849,9 @@ print(f"DELIM_POS:{res}")
 
     lua = transpile_ir(code, optimize=True)
     body = lua.split("function scan_until_delim")[1].split("end")[0]
-    assert "string.byte" in body
+    # Byte comparisons specialize to _luthon_byte_at (bytes-aware
+    # string.byte), not the generic comparison helper.
+    assert "_luthon_byte_at" in body
     assert "_luthon_cmp" not in body
 
 

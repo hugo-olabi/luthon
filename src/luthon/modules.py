@@ -54,23 +54,25 @@ class ModuleLoader:
     def load(self, name: str):
         if name in self.cache:
             return self.cache[name]
-
-    def loaded_deps(self):
-        return dict(self._deps)
         path = self.find(name)
         if path is None:
             raise ImportError(f"module not found: {name}")
-        source = open(path).read()
-        # execute via transpiler into a fresh namespace
-        from .transpiler import transpile
-        code = transpile(source)
+        with open(path) as f:
+            source = f.read()
+        # Execute the Python source in a fresh namespace. (The transpiled Lua
+        # artifact only runs under LuaJIT; see luthon/lua/modules.lua for the
+        # runtime-side module loader.)
         ns = {"__name__": name, "__file__": path}
-        exec(compile(code, path, "exec"), ns)
+        exec(compile(source, path, "exec"), ns)
         self.cache[name] = ns
         try:
             import hashlib
-            h = hashlib.sha256(open(path,"rb").read()).hexdigest()
+            with open(path, "rb") as f:
+                h = hashlib.sha256(f.read()).hexdigest()
             self._deps[name] = (path, h)
         except OSError:
             pass
         return ns
+
+    def loaded_deps(self):
+        return dict(self._deps)

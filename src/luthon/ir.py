@@ -1042,6 +1042,17 @@ class IRLowerer:
                         t_kw = self._new_tmp()
                         self._emit("CALL", ["_luthon_extract_kwargs", "..."], result=t_kw)
                         self._emit("STORE", [kwarg_name, t_kw])
+                    # Unpack default parameter values (mirrors the plain
+                    # FunctionDef path; omitted without this, defaulted
+                    # parameters of class methods stay nil).
+                    m_args_list = stmt.args.args
+                    m_defaults = stmt.args.defaults
+                    if m_defaults:
+                        m_offset = len(m_args_list) - len(m_defaults)
+                        for i, default in enumerate(m_defaults):
+                            param_name = _safe_var(m_args_list[m_offset + i].arg)
+                            def_tmp = self.lower_expr(default)
+                            self._emit("DEFAULT_ARG", [param_name, def_tmp])
                     for s2 in stmt.body:
                         self.lower_stmt(s2)
                     if not stmt.body or not isinstance(stmt.body[-1], ast.Return):
@@ -1497,6 +1508,13 @@ class IRLowerer:
                 self._emit("CONST", [False], result=t)
             elif v is None:
                 self._emit("CONST", [None], result=t)
+            elif isinstance(v, bytes):
+                # Bytes literals are real bytes values (the _bytes_mt table
+                # with the raw string in slot 1), not bare Lua strings.  The
+                # raw bytes are carried in the instruction and escaped
+                # byte-exactly at emission.
+                t = self._new_tmp()
+                self._emit("MAKE_BYTES", [v], result=t)
             else:
                 self._emit("CONST", [v], result=t)
             return t
@@ -1641,7 +1659,8 @@ class IRLowerer:
                 and len(node.comparators) == 1
                 and isinstance(node.comparators[0], (ast.Tuple, ast.List))
                 and len(node.comparators[0].elts) <= 6
-                and all(isinstance(elt, ast.Constant) for elt in node.comparators[0].elts)
+                and all(isinstance(elt, ast.Constant) and not isinstance(elt.value, bytes)
+                        for elt in node.comparators[0].elts)
             ):
                 is_in = isinstance(node.ops[0], ast.In)
                 elts = node.comparators[0].elts
@@ -1742,7 +1761,12 @@ class IRLowerer:
                 )
                 and not getattr(node, "keywords", None)
             ):
-                return self.lower_expr(node.func.value)
+                # str.encode yields real bytes; bytes.decode yields str.
+                helper = "_luthon_str_encode" if node.func.attr == "encode" else "_luthon_str_decode"
+                obj = self.lower_expr(node.func.value)
+                t = self._new_tmp()
+                self._emit("CALL", [helper, obj], result=t)
+                return t
 
             if (
                 isinstance(node.func, ast.Attribute)

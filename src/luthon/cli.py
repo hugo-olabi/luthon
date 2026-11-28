@@ -12,6 +12,86 @@ from .cache import CompilationCache
 from .semantic import analyze
 
 
+def _build_luajit_cmd(lua_path: Path, script_args: list[str] | None, profile: bool, dump_traces: bool) -> list[str]:
+    """Build the luajit command line for a compiled artifact."""
+    cmd = ["luajit"]
+    if profile:
+        cmd.extend(["-jp"])
+    if dump_traces:
+        cmd.extend(["-jdump"])
+    cmd.append(str(lua_path))
+    if script_args:
+        cmd.extend(script_args)
+    return cmd
+
+
+def _build_exec_env(
+    input_path: Path,
+    no_cache: bool,
+    module_cache: bool,
+    cache_dir: str | None,
+    pure: bool,
+) -> dict:
+    """Build the child-process environment for a LuaJIT run.
+
+    Sets Luthon cache/stdlib locations, augments PYTHONPATH and LUA_PATH with
+    the package runtime, locates libpython and the native C library, and
+    pre-builds the native library if missing.
+    """
+    env = os.environ.copy()
+    if no_cache:
+        if not module_cache:
+            env["LUTHON_NO_CACHE"] = "1"
+    elif cache_dir:
+        env["LUTHON_CACHE_DIR"] = str(Path(cache_dir).resolve())
+    else:
+        env["LUTHON_CACHE_DIR"] = str((Path.cwd() / ".luthon_cache").resolve())
+    env["LUTHON_EXECUTED_FILE"] = str(Path(input_path).resolve())
+    luthon_sp = str(Path.home() / ".luthon" / "site-packages")
+    env["LUTHON_SITE_PACKAGES"] = luthon_sp
+    if "VIRTUAL_ENV" not in env and sys.prefix != getattr(sys, "base_prefix", sys.prefix):
+        env["VIRTUAL_ENV"] = sys.prefix
+    script_dir = str(Path(input_path).resolve().parent)
+    cwd_dir = str(Path.cwd().resolve())
+    existing_py_path = env.get("PYTHONPATH", "")
+    paths_to_add = [script_dir]
+    if cwd_dir != script_dir:
+        paths_to_add.append(cwd_dir)
+    paths_to_add.append(luthon_sp)
+    if existing_py_path:
+        paths_to_add.append(existing_py_path)
+    env["PYTHONPATH"] = os.pathsep.join(paths_to_add)
+    if pure:
+        env["LUTHON_PURE"] = "1"
+    pkg_src = str(Path(__file__).parent.parent)
+    pkg_root = str(Path(__file__).parent.parent.parent)
+    current_lua_path = env.get("LUA_PATH", ";;")
+    if pure:
+        extra_paths = f"{pkg_root}/?.lua;{pkg_src}/?.lua;{pkg_src}/?/init.lua;{pkg_src}/luthon/lua/?.lua"
+    else:
+        extra_paths = f"{pkg_root}/?.lua;{pkg_src}/?.lua;{pkg_src}/?/init.lua;{pkg_src}/luthon/lua/?.lua;{pkg_src}/luthon/lua/native/?.lua;{pkg_src}/luthon/lua/native/?/init.lua"
+    env["LUA_PATH"] = f"{extra_paths};{current_lua_path}" if current_lua_path != ";;" else f"{extra_paths};;"
+
+    import sysconfig
+    libdir = sysconfig.get_config_var("LIBDIR")
+    ldlib = sysconfig.get_config_var("LDLIBRARY")
+    if libdir and ldlib:
+        libpy_path = Path(libdir) / ldlib
+        if libpy_path.exists():
+            env["LUTHON_LIBPYTHON"] = str(libpy_path)
+
+    try:
+        from .native.build_capi import get_native_library_path, compile_native_library
+        native_lib = get_native_library_path()
+        if not native_lib.exists():
+            native_lib = compile_native_library()
+        if native_lib.exists():
+            env["LUTHON_LIB"] = str(native_lib.resolve())
+    except Exception:
+        pass
+    return env
+
+
 def cache_key(
     input_path: Path | str,
     use_ir: bool = True,
@@ -20,7 +100,8 @@ def cache_key(
     pure: bool = False,
 ) -> str:
     """Build a cache key that captures every flag affecting the emitted artifact."""
-    key = f"{input_path}:{'ir' if use_ir else 'ast'}"
+    resolved = os.path.realpath(input_path)
+    key = f"{resolved}:{'ir' if use_ir else 'ast'}"
     if optimize:
         key += ":opt"
     if sourcemap:
@@ -104,54 +185,8 @@ def run_file(
             cache_key(input_path, use_ir=use_ir, optimize=optimize, pure=pure)
         )
         if cached_lua is not None:
-            cmd = ["luajit"]
-            if profile:
-                cmd.extend(["-jp"])
-            if dump_traces:
-                cmd.extend(["-jdump"])
-            cmd.append(str(cached_lua))
-            if script_args:
-                cmd.extend(script_args)
-            env = os.environ.copy()
-            if no_cache:
-                if not module_cache:
-                    env["LUTHON_NO_CACHE"] = "1"
-            elif cache_dir:
-                env["LUTHON_CACHE_DIR"] = str(Path(cache_dir).resolve())
-            else:
-                env["LUTHON_CACHE_DIR"] = str((Path.cwd() / ".luthon_cache").resolve())
-            env["LUTHON_EXECUTED_FILE"] = str(Path(input_path).resolve())
-            luthon_sp = str(Path.home() / ".luthon" / "site-packages")
-            env["LUTHON_SITE_PACKAGES"] = luthon_sp
-            script_dir = str(Path(input_path).resolve().parent)
-            cwd_dir = str(Path.cwd().resolve())
-            existing_py_path = env.get("PYTHONPATH", "")
-            paths_to_add = [script_dir]
-            if cwd_dir != script_dir:
-                paths_to_add.append(cwd_dir)
-            paths_to_add.append(luthon_sp)
-            if existing_py_path:
-                paths_to_add.append(existing_py_path)
-            env["PYTHONPATH"] = os.pathsep.join(paths_to_add)
-            if pure:
-                env["LUTHON_PURE"] = "1"
-            pkg_src = str(Path(__file__).parent.parent)
-            pkg_root = str(Path(__file__).parent.parent.parent)
-            current_lua_path = env.get("LUA_PATH", ";;")
-            if pure:
-                extra_paths = f"{pkg_root}/?.lua;{pkg_src}/?.lua;{pkg_src}/?/init.lua;{pkg_src}/luthon/lua/?.lua"
-            else:
-                extra_paths = f"{pkg_root}/?.lua;{pkg_src}/?.lua;{pkg_src}/?/init.lua;{pkg_src}/luthon/lua/?.lua;{pkg_src}/luthon/lua/native/?.lua;{pkg_src}/luthon/lua/native/?/init.lua"
-            env["LUA_PATH"] = f"{extra_paths};{current_lua_path}" if current_lua_path != ";;" else f"{extra_paths};;"
-            try:
-                from .native.build_capi import get_native_library_path, compile_native_library
-                native_lib = get_native_library_path()
-                if not native_lib.exists():
-                    native_lib = compile_native_library()
-                if native_lib.exists():
-                    env["LUTHON_LIB"] = str(native_lib.resolve())
-            except Exception:
-                pass
+            cmd = _build_luajit_cmd(cached_lua, script_args, profile, dump_traces)
+            env = _build_exec_env(input_path, no_cache, module_cache, cache_dir, pure)
             proc = subprocess.run(cmd, env=env)
             return proc.returncode
 
@@ -170,66 +205,8 @@ def run_file(
             dump_vectorization=dump_vectorization,
         )
 
-        cmd = ["luajit"]
-        if profile:
-            cmd.extend(["-jp"])
-        if dump_traces:
-            cmd.extend(["-jdump"])
-        cmd.append(str(tmp_lua_path))
-        if script_args:
-            cmd.extend(script_args)
-
-        env = os.environ.copy()
-        if no_cache:
-            if not module_cache:
-                env["LUTHON_NO_CACHE"] = "1"
-        elif cache_dir:
-            env["LUTHON_CACHE_DIR"] = str(Path(cache_dir).resolve())
-        else:
-            env["LUTHON_CACHE_DIR"] = str((Path.cwd() / ".luthon_cache").resolve())
-        env["LUTHON_EXECUTED_FILE"] = str(Path(input_path).resolve())
-        luthon_sp = str(Path.home() / ".luthon" / "site-packages")
-        env["LUTHON_SITE_PACKAGES"] = luthon_sp
-        if "VIRTUAL_ENV" not in env and sys.prefix != getattr(sys, "base_prefix", sys.prefix):
-            env["VIRTUAL_ENV"] = sys.prefix
-        script_dir = str(Path(input_path).resolve().parent)
-        cwd_dir = str(Path.cwd().resolve())
-        existing_py_path = env.get("PYTHONPATH", "")
-        paths_to_add = [script_dir]
-        if cwd_dir != script_dir:
-            paths_to_add.append(cwd_dir)
-        paths_to_add.append(luthon_sp)
-        if existing_py_path:
-            paths_to_add.append(existing_py_path)
-        env["PYTHONPATH"] = os.pathsep.join(paths_to_add)
-        if pure:
-            env["LUTHON_PURE"] = "1"
-        pkg_src = str(Path(__file__).parent.parent)
-        pkg_root = str(Path(__file__).parent.parent.parent)
-        current_lua_path = env.get("LUA_PATH", ";;")
-        if pure:
-            extra_paths = f"{pkg_root}/?.lua;{pkg_src}/?.lua;{pkg_src}/?/init.lua;{pkg_src}/luthon/lua/?.lua"
-        else:
-            extra_paths = f"{pkg_root}/?.lua;{pkg_src}/?.lua;{pkg_src}/?/init.lua;{pkg_src}/luthon/lua/?.lua;{pkg_src}/luthon/lua/native/?.lua;{pkg_src}/luthon/lua/native/?/init.lua"
-        env["LUA_PATH"] = f"{extra_paths};{current_lua_path}" if current_lua_path != ";;" else f"{extra_paths};;"
-
-        import sysconfig
-        libdir = sysconfig.get_config_var('LIBDIR')
-        ldlib = sysconfig.get_config_var('LDLIBRARY')
-        if libdir and ldlib:
-            libpy_path = Path(libdir) / ldlib
-            if libpy_path.exists():
-                env["LUTHON_LIBPYTHON"] = str(libpy_path)
-
-        try:
-            from .native.build_capi import get_native_library_path, compile_native_library
-            native_lib = get_native_library_path()
-            if not native_lib.exists():
-                native_lib = compile_native_library()
-            if native_lib.exists():
-                env["LUTHON_LIB"] = str(native_lib.resolve())
-        except Exception:
-            pass
+        cmd = _build_luajit_cmd(tmp_lua_path, script_args, profile, dump_traces)
+        env = _build_exec_env(input_path, no_cache, module_cache, cache_dir, pure)
 
         proc = subprocess.run(cmd, env=env)
         return proc.returncode
@@ -257,8 +234,9 @@ def run_code(
     with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tmp_py:
         tmp_py.write(code)
         tmp_py_path = Path(tmp_py.name)
+    nyi_prev = os.environ.get("LUTHON_NYI_FILE")
     try:
-        if "LUTHON_NYI_FILE" not in os.environ:
+        if nyi_prev is None:
             os.environ["LUTHON_NYI_FILE"] = str((Path.cwd() / "luthon_inline.luthon-nyi").resolve())
         return run_file(
             input_path=tmp_py_path,
@@ -274,6 +252,8 @@ def run_code(
             module_cache=not no_cache,
         )
     finally:
+        if nyi_prev is None:
+            os.environ.pop("LUTHON_NYI_FILE", None)
         try:
             if tmp_py_path.exists():
                 tmp_py_path.unlink()
