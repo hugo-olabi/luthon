@@ -22,3 +22,4 @@ src/luthon/native/build/
 .agents/
 .venv/
 uv.lock
+thirdparty-tests/**/*
