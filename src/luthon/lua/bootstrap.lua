@@ -1129,9 +1129,45 @@ function _luthon_add(a, b)
   return a + b
 end
 
+-- Python truthiness: None, False, 0, 0.0, "", empty containers and
+-- objects whose __bool__/__len__ say so are falsy.  Lua's native
+-- truthiness differs (0 and "" are truthy), so conditionals must go
+-- through this helper instead of a bare `if x then`.
 function _luthon_truthy(x)
   if x == nil or x == false or x == _G.None or x == _G._luthon_none then return false end
-  if type(x) == "table" and (rawget(x, "__is_none__") or rawget(x, "_is_py_none")) then return false end
+  local tx = type(x)
+  if tx == "number" then return x ~= 0 end
+  if tx == "string" then return #x > 0 end
+  if tx == "table" then
+    local mt = getmetatable(x)
+    if mt then
+      -- Built-in containers: empty is falsy.
+      if mt.__list__ or mt.__tuple__ then return #x > 0 end
+      if mt.__dict__ then return next(x) ~= nil end
+      if mt.__bytes__ then
+        local s = rawget(x, 1)
+        if type(s) == "string" then return #s > 0 end
+        return (rawget(x, "_len") or 0) > 0
+      end
+    end
+    if rawget(x, "__is_none__") or rawget(x, "_is_py_none") then return false end
+    local cls = rawget(x, '__class__')
+    if cls ~= nil then
+      -- User-defined __bool__ wins over __len__ (Python's rule).
+      local bf = _luthon_class_get(cls, '__bool__')
+      if type(bf) == 'function' then
+        local ok, res = pcall(bf, x)
+        if ok then return res and true or false end
+      end
+      local lf = _luthon_class_get(cls, '__len__')
+      if type(lf) == 'function' then
+        local ok, res = pcall(lf, x)
+        if ok and type(res) == 'number' then return res ~= 0 end
+      end
+      return true
+    end
+    return next(x) ~= nil
+  end
   return true
 end
 _G._luthon_truthy = _luthon_truthy
@@ -1408,6 +1444,7 @@ function set(t)
 end
 
 local _frozenset_mt = {
+  __frozenset__ = true,
   __index = _set_methods,
   __newindex = function() error("frozenset is immutable") end
 }
@@ -1452,6 +1489,15 @@ function len(t)
   if type(t) == "string" then return #t end
   if type(t) == "table" then
     if rawget(t, "_len") ~= nil then return rawget(t, "_len") end
+    -- User classes may define __len__; Python's len() honours it.
+    local cls = rawget(t, '__class__')
+    if cls ~= nil then
+      local lf = _luthon_class_get(cls, '__len__')
+      if type(lf) == 'function' then
+        local ok, res = pcall(lf, t)
+        if ok and type(res) == 'number' then return res end
+      end
+    end
     local n = #t
     if n > 0 then return n end
     local count = 0
