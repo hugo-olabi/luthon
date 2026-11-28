@@ -7026,6 +7026,25 @@ function json._raw_decode(s, idx)
     end
     return arr
   end
+  -- Encode a Unicode codepoint as UTF-8 (handles astral planes).
+  local function json_utf8_encode(cp)
+    if cp < 0x80 then return string.char(cp) end
+    if cp < 0x800 then
+      return string.char(0xC0 + math.floor(cp / 0x40), 0x80 + cp % 0x40)
+    end
+    if cp < 0x10000 then
+      return string.char(0xE0 + math.floor(cp / 0x1000),
+                         0x80 + math.floor(cp / 0x40) % 0x40,
+                         0x80 + cp % 0x40)
+    end
+    if cp <= 0x10FFFF then
+      return string.char(0xF0 + math.floor(cp / 0x40000),
+                         0x80 + math.floor(cp / 0x10000) % 0x40,
+                         0x80 + math.floor(cp / 0x1000) % 0x40,
+                         0x80 + cp % 0x40)
+    end
+    return "\xEF\xBF\xBD"  -- U+FFFD replacement character
+  end
   function parse_string()
     pos = pos + 1
     local result = {}
@@ -7043,9 +7062,18 @@ function json._raw_decode(s, idx)
         elseif esc == "b" then result[#result+1] = "\b"
         elseif esc == "f" then result[#result+1] = "\f"
         elseif esc == "u" then
-          local hex = s:sub(pos+1, pos+4)
-          result[#result+1] = string.char(tonumber(hex, 16))
+          local cp = tonumber(s:sub(pos+1, pos+4), 16) or 0xFFFD
           pos = pos + 4
+          -- Combine UTF-16 surrogate pairs (e.g. "\\uD83D\\uDE00" -> U+1F600).
+          if cp >= 0xD800 and cp <= 0xDBFF
+             and s:sub(pos+1, pos+1) == "\\" and s:sub(pos+2, pos+2) == "u" then
+            local lo = tonumber(s:sub(pos+3, pos+6), 16)
+            if lo and lo >= 0xDC00 and lo <= 0xDFFF then
+              cp = 0x10000 + (cp - 0xD800) * 0x400 + (lo - 0xDC00)
+              pos = pos + 6
+            end
+          end
+          result[#result+1] = json_utf8_encode(cp)
         else
           result[#result+1] = esc
         end

@@ -47,6 +47,28 @@ def get_source_files() -> List[Path]:
     return sources
 
 
+def _libpng_available() -> bool:
+    """Detect libpng headers+library availability for the native build.
+
+    Uses pkg-config first, then falls back to a preprocessor-only header
+    probe (works without pkg-config when png.h is on the default include
+    path). When unavailable, png-dependent sources are excluded so the
+    library still builds; PNG codec features degrade at runtime.
+    """
+    try:
+        subprocess.run(["pkg-config", "--exists", "libpng"], check=True, capture_output=True)
+        return True
+    except Exception:
+        pass
+    cc = os.environ.get("CC") or shutil.which("gcc") or shutil.which("clang") or "cc"
+    try:
+        r = subprocess.run([cc, "-E", "-x", "c", "-"], input="#include <png.h>\n",
+                           capture_output=True, text=True)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
 def compile_capi_proxy(force: bool = False) -> Path:
     """Compiles modular C translation units into libluthon_capi.so and libluthon_capi.a."""
     native_dir = Path(__file__).parent.resolve()
@@ -60,6 +82,14 @@ def compile_capi_proxy(force: bool = False) -> Path:
 
     if not sources:
         raise RuntimeError(f"No C source files found in {native_dir}")
+
+    # Degrade gracefully when libpng is unavailable: exclude png-dependent
+    # translation units instead of failing the whole build.
+    if not _libpng_available():
+        sources = [s for s in sources
+                   if "#include <png.h>" not in s.read_text(errors="replace")]
+        if not sources:
+            raise RuntimeError(f"No C source files found in {native_dir}")
 
     # Check timestamps for incremental rebuild
     if not force and lib_path.exists():
@@ -94,13 +124,14 @@ def compile_capi_proxy(force: bool = False) -> Path:
 
     # Check if libpng is available and add flags
     ldflags = []
-    try:
-        png_cflags = subprocess.check_output(["pkg-config", "--cflags", "libpng"], text=True).strip().split()
-        png_libs = subprocess.check_output(["pkg-config", "--libs", "libpng"], text=True).strip().split()
-        cflags.extend(png_cflags)
-        ldflags.extend(png_libs)
-    except Exception:
-        ldflags.append("-lpng")
+    if _libpng_available():
+        try:
+            png_cflags = subprocess.check_output(["pkg-config", "--cflags", "libpng"], text=True).strip().split()
+            png_libs = subprocess.check_output(["pkg-config", "--libs", "libpng"], text=True).strip().split()
+            cflags.extend(png_cflags)
+            ldflags.extend(png_libs)
+        except Exception:
+            ldflags.append("-lpng")
 
     obj_files = []
     # 1. Compile each translation unit to .o
