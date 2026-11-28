@@ -1064,6 +1064,50 @@ def generate(module, sourcemap=None):
         out.append(c + ".__index = " + c)
         out.append(c + ".__name__ = '" + c + "'")
         out.append(c + ".__name = '" + c + "'")
+
+        # Statically decide whether this class's inheritance chain can carry
+        # properties; only then does __newindex need to probe for descriptors.
+        class_props = getattr(module, "class_props", None) or {}
+        class_bases = getattr(module, "class_bases", None) or {}
+
+        def _chain_has_props(name, _seen=None):
+            if _seen is None:
+                _seen = set()
+            if name in _seen:
+                return False
+            _seen.add(name)
+            if class_props.get(name):
+                return True
+            base = class_bases.get(name)
+            if base is None:
+                # no recorded base -> inherits object only
+                return False
+            if base == "":
+                # dynamic/unknown base -> be conservative
+                return True
+            if base not in class_props and base not in class_bases and base != "object":
+                # imported/prelude base we cannot inspect -> be conservative
+                return True
+            return _chain_has_props(base, _seen)
+
+        if _chain_has_props(c):
+            newindex_body = (
+                "local sa = rawget(inst, '__setattr__'); "
+                "if sa == nil then sa = _luthon_class_get(" + c + ", '__setattr__') end; "
+                "if type(sa) == 'function' then sa(inst, k, v) "
+                "else "
+                "local prop = nil; "
+                "prop = _luthon_class_get(" + c + ", k); "
+                "if type(prop) == 'table' and type(prop.__set__) == 'function' then prop:__set__(inst, v) "
+                "else rawset(inst, k, v) end "
+                "end; "
+            )
+        else:
+            newindex_body = (
+                "local sa = rawget(inst, '__setattr__'); "
+                "if sa == nil then sa = _luthon_class_get(" + c + ", '__setattr__') end; "
+                "if type(sa) == 'function' then sa(inst, k, v) else rawset(inst, k, v) end; "
+            )
         mt_setup = (
             c + ".__instance_mt = {__index = function(inst, k) "
             "if k == '__class__' then return rawget(inst, '__class__') end; "
@@ -1086,9 +1130,8 @@ def generate(module, sourcemap=None):
             "if type(g) == 'function' then return g(inst, k) end; "
             "return nil end, "
             "__newindex = function(inst, k, v) "
-            "local sa = rawget(inst, '__setattr__') or (rawget(inst, '__class__') and inst.__class__.__setattr__); "
-            "if type(sa) == 'function' then sa(inst, k, v) else rawset(inst, k, v) end; "
-            "local py = rawget(inst, '_py'); if py ~= nil then pcall(function() py[k] = v end) end end, "
+            + newindex_body +
+            "local py = rawget(inst, '_py'); if py ~= nil then pcall(_luthon_py_set, py, k, v) end end, "
             "__tostring = function(inst) "
             "local s = inst.__str__; if type(s) == 'function' then return s(inst) end; "
             "local r = inst.__repr__; if type(r) == 'function' then return r(inst) end; "

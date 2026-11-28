@@ -6,7 +6,7 @@ basic blocks of instructions. Conditionals/loops become branch + label blocks.
 
 from dataclasses import dataclass, field
 import ast
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 
 @dataclass
@@ -50,6 +50,8 @@ class Module:
     instrs: List[Instr] = field(default_factory=list)
     blocks: List[Block] = field(default_factory=list)
     native_structs: List[Tuple[str, str, List[str]]] = field(default_factory=list)
+    class_props: Dict[str, bool] = field(default_factory=dict)
+    class_bases: Dict[str, str] = field(default_factory=dict)
 
 
 LUA_RESERVED_KEYWORDS = {
@@ -151,6 +153,9 @@ class IRLowerer:
         self._try_depth = 0
         self._try_loop_depth_stack = []
         self._imported_modules = set()
+        self._module_class_names = set()
+        self._class_props: Dict[str, bool] = {}
+        self._class_bases: Dict[str, str] = {}
 
     def _new_tmp(self):
         self._tmp += 1
@@ -176,7 +181,23 @@ class IRLowerer:
         self._cur_fn.blocks.append(b)
         return b
 
+    def _scan_module_class_names(self, module_node):
+        """Collect module-level class names, minus any name reassigned or shadowed
+        anywhere in the module (so static class-call detection stays sound)."""
+        names = set()
+        assigned = set()
+        for n in ast.walk(module_node):
+            if isinstance(n, ast.ClassDef):
+                names.add(n.name)
+            elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                assigned.add(n.id)
+            elif isinstance(n, (ast.Import, ast.ImportFrom)):
+                for alias in n.names:
+                    assigned.add(alias.asname or alias.name.split(".")[0])
+        self._module_class_names = names - assigned
+
     def lower_module(self, node, scope=None):
+        self._scan_module_class_names(node)
         # module-level instructions go into a synthetic function? Keep as module instrs/blocks
         fn = Function(name="main", is_entry_point=True)
         self._cur_fn = fn
@@ -189,6 +210,8 @@ class IRLowerer:
         if scope is not None:
             fn.locals = sorted(scope.locals.keys())
             self.module.globals = sorted(scope.locals.keys())
+        self.module.class_props = self._class_props
+        self.module.class_bases = self._class_bases
         for f in self.module.functions:
             normalize_basic_blocks_function(f)
         return self.module
@@ -933,6 +956,12 @@ class IRLowerer:
             if node.bases:
                 base_tmp = self.lower_expr(node.bases[0])
                 self._emit("SET_ATTR", [node.name, "__base__", base_tmp])
+                if isinstance(node.bases[0], ast.Name):
+                    self._class_bases[node.name] = node.bases[0].id
+                else:
+                    # Dynamic/unknown base: marker consumed by codegen to choose the
+                    # conservative (property-probing) __newindex.
+                    self._class_bases[node.name] = ""
 
             # Set __name__ and __dataclass_fields__ on class
             name_tmp = self._new_tmp()
@@ -1070,6 +1099,7 @@ class IRLowerer:
                     if stmt.decorator_list:
                         for dec in reversed(stmt.decorator_list):
                             if isinstance(dec, ast.Name) and dec.id == "property":
+                                self._class_props[node.name] = True
                                 prop_tmp = self._new_tmp()
                                 prop_ref = f'{node.name}["{fn_subname}"]' if fn_subname in LUA_RESERVED_KEYWORDS else f"{node.name}.{fn_subname}"
                                 self._emit("CALL", ["property", prop_ref], result=prop_tmp)
@@ -1078,6 +1108,7 @@ class IRLowerer:
                                 else:
                                     self._emit("SET_ATTR", [node.name, stmt.name, prop_tmp])
                             elif isinstance(dec, ast.Attribute) and isinstance(dec.value, ast.Name) and dec.attr in ("setter", "deleter", "getter"):
+                                self._class_props[node.name] = True
                                 base_prop = self._new_tmp()
                                 if dec.value.id in LUA_RESERVED_KEYWORDS:
                                     self._emit("SUBSCR", [node.name, f'"{dec.value.id}"'], result=base_prop)
@@ -1782,7 +1813,16 @@ class IRLowerer:
                     else:
                         self._emit("GET_ATTR", [obj, attr], result=meth)
                     target_fn = meth
-                    pos_args = [obj]
+                    # Python `Class.method(...)` is an unbound call: the receiver must
+                    # NOT be prepended. `obj.method(...)` binds the receiver, so the
+                    # generated call passes obj as the first (self) argument.
+                    if (
+                        isinstance(node.func.value, ast.Name)
+                        and node.func.value.id in self._module_class_names
+                    ):
+                        pos_args = []
+                    else:
+                        pos_args = [obj]
             else:
                 target_fn = self.lower_expr(node.func)
                 pos_args = []
