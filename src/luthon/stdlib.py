@@ -693,6 +693,22 @@ function _luthon_reg_fn(fn, params)
   return fn
 end
 
+function _luthon_class_get(cls, k)
+  local v = rawget(cls, k)
+  if v ~= nil then return v end
+  local b = rawget(cls, '__base__')
+  while type(b) == 'table' do
+    v = rawget(b, k)
+    if v ~= nil then return v end
+    b = rawget(b, '__base__')
+  end
+  return nil
+end
+
+function _luthon_py_get(py, k) return py[k] end
+
+function _luthon_py_set(py, k, v) py[k] = v end
+
 function _luthon_bind_method(cv, inst)
   local bm = function(...)
     if select(1, ...) == inst then
