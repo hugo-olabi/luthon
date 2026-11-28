@@ -2797,17 +2797,87 @@ function unpack_list(t)
   return t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10]
 end
 function list_repeat(t, n) local r={}; for i=1,n do for _,v in ipairs(t) do r[#r+1]=v end end; return r end
+
+-- Python-compatible number formatting for LuaJIT doubles.
+-- LuaJIT's tostring uses %.14g, which differs from Python str()/repr() for
+-- numbers with more than 14 significant digits (e.g. 449999985000000 prints
+-- as 4.49999985e+14) and for non-integral floats (0.1+0.2 prints as 0.3).
+--
+-- Strategy: Lua has a single number type, so int-valued and float-valued
+-- numbers are indistinguishable at runtime. Integral values print as plain
+-- digits (Python int semantics, and round-trippable for floats);
+-- non-integral values use the shortest round-tripping digit string
+-- (probing %.14g..%.17g, like CPython's shortest-repr algorithm),
+-- reformatted with Python's fixed/exponential threshold (fixed iff
+-- -4 <= decimal exponent <= 15, else scientific with a signed 2+-digit
+-- exponent, e.g. 1e-05, 1.5e+308).
+function _luthon_num_str(x)
+  if x ~= x then return "nan" end
+  if x == math.huge then return "inf" end
+  if x == -math.huge then return "-inf" end
+  if x == math.floor(x) and math.abs(x) < 1e16 then
+    return string.format("%.0f", x)
+  end
+  local s
+  for p = 14, 17 do
+    s = string.format("%." .. p .. "g", x)
+    if tonumber(s) == x then break end
+  end
+  local sign = ""
+  if s:sub(1, 1) == "-" then sign = "-"; s = s:sub(2) end
+  local mant, exps = s:match("^(%d*%.?%d*)e([%+%-]%d+)$")
+  local E = 0
+  if not mant then mant = s end
+  if exps then E = tonumber(exps) end
+  local A, B = mant:match("^(%d*)%.?(%d*)$")
+  if not A then A, B = mant, "" end
+  local D = A .. B
+  local la = #A
+  local e = E + la - #D
+  -- strip leading zeros (their count is already baked into e)
+  while #D > 1 and D:sub(1, 1) == "0" do D = D:sub(2) end
+  -- strip trailing zeros (each shifts the exponent up by one)
+  while #D > 1 and D:sub(#D, #D) == "0" do D = D:sub(1, #D - 1); e = e + 1 end
+  local e_py = e + #D - 1
+  if e_py < -4 or e_py >= 16 then
+    local frac = D:sub(2)
+    local m = D:sub(1, 1)
+    if #frac > 0 then m = m .. "." .. frac end
+    local es = string.format("%+03d", e_py)
+    return sign .. m .. "e" .. es
+  end
+  -- Fixed notation: the decimal point sits after digit (point_pos) of D,
+  -- where value = D_int x 10^e and point_pos = #D + e.
+  local point_pos = #D + e
+  if point_pos <= 0 then
+    return sign .. "0." .. string.rep("0", -point_pos) .. D
+  elseif point_pos >= #D then
+    return sign .. D .. string.rep("0", point_pos - #D) .. ".0"
+  else
+    return sign .. D:sub(1, point_pos) .. "." .. D:sub(point_pos + 1)
+  end
+end
+_G._luthon_num_str = _luthon_num_str
+
 local _raw_str = function(x)
   if x == nil or x == _G._luthon_none or (type(x) == "table" and rawget(x, "__is_none__") == true) then return "None" end
   if x == false then return "False" end
   if x == true then return "True" end
+  if type(x) == "number" then return _luthon_num_str(x) end
+  if type(x) == "table" then
+    -- Python's str() of a built-in container is its repr().
+    local mt = getmetatable(x)
+    if mt and (mt.__list__ or mt.__tuple__ or mt.__dict__ or mt.__set__ or mt.__frozenset__) then
+      return repr(x)
+    end
+  end
   return tostring(x)
 end
 
 function _luthon_str(x)
   local tx = type(x)
   if tx == "string" then return x
-  elseif tx == "number" then return tostring(x)
+  elseif tx == "number" then return _luthon_num_str(x)
   elseif tx == "boolean" then return x and "True" or "False"
   elseif x == nil or x == _G._luthon_none then return "None"
   end
@@ -2879,6 +2949,7 @@ function repr(x)
       return "(" .. table.concat(parts, ", ") .. ")"
     end
   end
+  if type(x) == "number" then return _luthon_num_str(x) end
   return tostring(x)
 end
 local _raw_bool = function(x)
