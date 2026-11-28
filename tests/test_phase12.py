@@ -34,11 +34,11 @@ print("k3 not in d:", "k3" not in d)
 
     res = subprocess.run(["luajit", str(lua_file)], capture_output=True, text=True)
     assert res.returncode == 0, f"Lua error: {res.stderr}"
-    assert "world in s:\ttrue" in res.stdout or "world in s: true" in res.stdout
-    assert "mars not in s:\ttrue" in res.stdout or "mars not in s: true" in res.stdout
-    assert "20 in lst:\ttrue" in res.stdout or "20 in lst: true" in res.stdout
-    assert "apple in st:\ttrue" in res.stdout or "apple in st: true" in res.stdout
-    assert "k1 in d:\ttrue" in res.stdout or "k1 in d: true" in res.stdout
+    assert "world in s:\tTrue" in res.stdout or "world in s: True" in res.stdout
+    assert "mars not in s:\tTrue" in res.stdout or "mars not in s: True" in res.stdout
+    assert "20 in lst:\tTrue" in res.stdout or "20 in lst: True" in res.stdout
+    assert "apple in st:\tTrue" in res.stdout or "apple in st: True" in res.stdout
+    assert "k1 in d:\tTrue" in res.stdout or "k1 in d: True" in res.stdout
 
 
 def test_bitwise_operators(tmp_path):

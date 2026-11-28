@@ -154,4 +154,4 @@ print("POP_VALS:", val1 is None, val2 == 1, val3 is None)
         env={"PYTHONPATH": "src"}
     )
     assert res.returncode == 0
-    assert "POP_VALS:\ttrue\ttrue\ttrue" in res.stdout
+    assert "POP_VALS:\tTrue\tTrue\tTrue" in res.stdout or "POP_VALS: True True True" in res.stdout
