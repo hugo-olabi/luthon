@@ -2,7 +2,10 @@ __pycache__/
 *.pyc
 .luthon_cache/
 .luthon-debug/
-bench/
+bench/*
+!bench/deluge/
+bench/deluge/*
+!bench/deluge/bench_deluge.py
 test_file.txt
 *.lua
 !src/luthon/lua/*.lua
