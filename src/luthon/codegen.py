@@ -9,6 +9,15 @@ def _lua_repr(v):
         return "false"
     if v is None:
         return "nil"
+    if isinstance(v, float):
+        # repr(inf) -> "inf" is not a Lua literal (it is an undefined global),
+        # so emit expressions that evaluate to the special values.
+        if v != v:
+            return "(0/0)"
+        if v == float("inf"):
+            return "(1/0)"
+        if v == float("-inf"):
+            return "(-1/0)"
     if isinstance(v, bytes):
         res = ['"']
         for b in v:
