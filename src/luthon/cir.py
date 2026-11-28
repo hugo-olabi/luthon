@@ -400,6 +400,15 @@ class TypeInferrer:
                 return {self.module_types[var_name]}
             return {ANY_TYPE}
 
+        elif op == "MOVE":
+            # MOVE is a pure value copy (e.g. range-loop counter init from a
+            # CONST): the result has exactly the operand's type. Without this,
+            # loop counters collapse to ANY_TYPE, which poisons the loop
+            # variable and every BINOP inside the loop, blocking all
+            # typed-arithmetic specialization (raw Lua `+`/`*`) in hot loops.
+            t = self._get_type(ins.args[0] if ins.args else None)
+            return {t}
+
         elif op == "STORE":
             var_name = ins.args[0] if ins.args else ""
             val_arg = ins.args[1] if len(ins.args) > 1 else None
